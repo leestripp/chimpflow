@@ -35,3 +35,4 @@ models/
 
 # engine runtime — local TTS binary, ggml libs, models (never commit)
 engine/
+container/omninet/

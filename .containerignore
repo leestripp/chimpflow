@@ -1,0 +1,10 @@
+.git/
+.daedalus/
+build/
+data/
+demo/build/
+engine/
+container/omninet/.git/
+*.wav
+*.mp3
+*.out

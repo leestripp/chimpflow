@@ -1,0 +1,36 @@
+# ChimpFlow voice service — all-in-one container (gateway + audio.cpp engine).
+# Build from repo root:  podman build -f container/Containerfile -t localhost/chimpflow:latest .
+# container/omninet/ must hold a fresh OmniNet checkout (container/build.sh refreshes it).
+
+# ---------- build stage ----------
+FROM docker.io/library/ubuntu:25.10 AS build
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake git ca-certificates pkg-config \
+      libssl-dev libsqlite3-dev nlohmann-json3-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY CMakeLists.txt /src/CMakeLists.txt
+COPY src/ /src/src/
+COPY container/omninet/ /src/omninet/
+# FETCHCONTENT_SOURCE_DIR_OMNINET: documented offline-build escape hatch (AGENTS.md).
+RUN cmake -S /src -B /src/build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+        -DFETCHCONTENT_SOURCE_DIR_OMNINET=/src/omninet \
+    && cmake --build /src/build -j"$(nproc)"
+
+# ---------- runtime stage ----------
+FROM docker.io/library/ubuntu:25.10
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libssl3t64 libsqlite3-0 libgomp1 ffmpeg ca-certificates curl tini espeak-ng \
+    && rm -rf /var/lib/apt/lists/*
+# Installed layout mirrors install.sh: binary + web/ side by side
+# (webRoot() resolves web/ relative to /proc/self/exe).
+COPY --from=build /src/build/chimpflow /usr/local/lib/chimpflow/chimpflow
+COPY web/ /usr/local/lib/chimpflow/web/
+COPY container/entrypoint.sh /usr/local/bin/chimpflow-entrypoint
+RUN chmod +x /usr/local/bin/chimpflow-entrypoint
+# Run as container-root: rootless podman maps it to the host user, so
+# writes into the mounted data volume land with the right ownership.
+EXPOSE 8090
+ENTRYPOINT ["tini", "--", "/usr/local/bin/chimpflow-entrypoint"]

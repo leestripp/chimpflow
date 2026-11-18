@@ -200,3 +200,39 @@ Design details live in [docs/design.md](docs/design.md); deployment (what runs w
 ## License
 
 MIT — see [LICENSE](LICENSE). Copyright (c) 2026 Lee Stripp and daedalus.
+
+## Podman container deployment (atomic/immutable hosts)
+
+For atomic distros (AerynOS, Fedora Atomic, …) where host installs are
+impractical, `container/` packages the gateway **and** the audio.cpp engine
+into one rootless Podman image. Only the gateway port is published, loopback
+only (`127.0.0.1:8090`).
+
+```bash
+bash container/build.sh          # refresh OmniNet + build localhost/chimpflow:latest
+
+# one-time runtime data layout
+mkdir -p ~/.local/share/chimpflow/{data,engine}
+cp -a engine/. ~/.local/share/chimpflow/engine/        # binary, ggml libs, models, voices
+# create ~/.local/share/chimpflow/engine/server.container.json from engine/server.json:
+#   backend "cpu", and rewrite every /projects/AI/ChimpFlow/engine prefix to /opt/chimpflow/engine
+
+cp container/chimpflow.container ~/.config/containers/systemd/
+loginctl enable-linger "$USER"   # start at boot without login
+systemctl --user daemon-reload
+systemctl --user start chimpflow
+journalctl --user -u chimpflow | grep omn_sk_   # bootstrap master key (shown once)
+```
+
+Save the bootstrap key as `~/.local/share/chimpflow/ADMIN_KEY` (mode 600) — it
+cannot be recovered otherwise. The db lives in the mounted
+`~/.local/share/chimpflow/data` volume; models/voices stay on the host and are
+mounted read-only from `~/.local/share/chimpflow/engine`, so image rebuilds
+never re-download gigabytes.
+
+Notes:
+- The runtime image needs `espeak-ng` (Kokoro phonemization) — without it the
+  engine answers HTTP 500 "Could not load eSpeak-ng" on every TTS request.
+- STT (whisper.cpp) is not yet containerized; `/admin/engine/stt` reports
+  `reachable: false` and transcription calls fail cleanly. TTS is unaffected.
+- Resource limits live in the quadlet (`PodmanArgs=--cpus=6 --memory=6g`).
