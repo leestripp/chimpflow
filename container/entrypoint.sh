@@ -25,5 +25,30 @@ for _ in $(seq 1 240); do
   sleep 0.5
 done
 
+# §STT 2026-11-18: whisper.cpp STT server. The gateway proxies
+# /v1/audio/transcriptions to CHIMPFLOW_STT_URL (default http://127.0.0.1:8081);
+# model name must match CHIMPFLOW_STT_MODEL (default ggml-tiny.en).
+WHISPER_DIR="${CHIMPFLOW_WHISPER_DIR:-/opt/chimpflow/whisper}"
+STT_MODEL="${CHIMPFLOW_STT_MODEL:-ggml-tiny.en}"
+if [ -x "$WHISPER_DIR/whisper-server" ] && [ -f "$WHISPER_DIR/models/$STT_MODEL.bin" ]; then
+  echo "[entrypoint] starting whisper-server (model: $STT_MODEL)"
+  "$WHISPER_DIR/whisper-server" --host 127.0.0.1 --port 8081 \
+      --model "$WHISPER_DIR/models/$STT_MODEL.bin" &
+  whisper_pid=$!
+  for _ in $(seq 1 240); do
+    if ! kill -0 "$whisper_pid" 2>/dev/null; then
+      echo "[entrypoint] FATAL: whisper-server died during startup" >&2
+      exit 1
+    fi
+    if (exec 3<>/dev/tcp/127.0.0.1/8081) 2>/dev/null; then
+      echo "[entrypoint] whisper-server up on 127.0.0.1:8081"
+      break
+    fi
+    sleep 0.5
+  done
+else
+  echo "[entrypoint] WARNING: whisper-server/model missing — STT disabled" >&2
+fi
+
 echo "[entrypoint] starting chimpflow gateway"
 exec /usr/local/lib/chimpflow/chimpflow

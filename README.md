@@ -204,8 +204,8 @@ MIT — see [LICENSE](LICENSE). Copyright (c) 2026 Lee Stripp and daedalus.
 ## Podman container deployment (atomic/immutable hosts)
 
 For atomic distros (AerynOS, Fedora Atomic, …) where host installs are
-impractical, `container/` packages the gateway **and** the audio.cpp engine
-into one rootless Podman image. Only the gateway port is published, loopback
+impractical, `container/` packages the gateway, the audio.cpp TTS engine,
+**and** the whisper.cpp STT server into one rootless Podman image. Only the gateway port is published, loopback
 only (`127.0.0.1:8090`).
 
 ```bash
@@ -233,6 +233,9 @@ never re-download gigabytes.
 Notes:
 - The runtime image needs `espeak-ng` (Kokoro phonemization) — without it the
   engine answers HTTP 500 "Could not load eSpeak-ng" on every TTS request.
-- STT (whisper.cpp) is not yet containerized; `/admin/engine/stt` reports
-  `reachable: false` and transcription calls fail cleanly. TTS is unaffected.
+- STT (whisper.cpp) is containerized since 2026-11-18 (§STT): the image builds
+  `whisper-server` v1.9.5 and bakes `ggml-tiny.en.bin` at
+  `/opt/chimpflow/whisper/`; the entrypoint starts it on 127.0.0.1:8081 before
+  the gateway. Override the model with `CHIMPFLOW_STT_MODEL` (gateway and
+  entrypoint read the same var — bake the matching `.bin` into the image).
 - Resource limits live in the quadlet (`PodmanArgs=--cpus=6 --memory=6g`).

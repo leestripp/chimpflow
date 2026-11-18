@@ -1,4 +1,5 @@
-# ChimpFlow voice service — all-in-one container (gateway + audio.cpp engine).
+# ChimpFlow voice service — all-in-one container (gateway + audio.cpp engine
+# + whisper.cpp STT server, §STT 2026-11-18).
 # Build from repo root:  podman build -f container/Containerfile -t localhost/chimpflow:latest .
 # container/omninet/ must hold a fresh OmniNet checkout (container/build.sh refreshes it).
 
@@ -18,6 +19,32 @@ RUN cmake -S /src -B /src/build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
         -DFETCHCONTENT_SOURCE_DIR_OMNINET=/src/omninet \
     && cmake --build /src/build -j"$(nproc)"
 
+
+# ---------- whisper.cpp STT build stage (§STT 2026-11-18) ----------
+# The gateway proxies /v1/audio/transcriptions to CHIMPFLOW_STT_URL
+# (default http://127.0.0.1:8081); without this stage nothing listens there.
+FROM docker.io/library/ubuntu:25.10 AS whisper-build
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake git ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+# Pinned release tag: reproducible builds; bump deliberately.
+RUN git clone --depth 1 --branch v1.9.5 https://github.com/ggerganov/whisper.cpp /whisper
+# GGML_NATIVE=OFF: runtime CPU dispatch, keeps the image portable across hosts.
+# WHISPER_BUILD_EXAMPLES=ON is required: whisper-server lives under examples/,
+# so EXAMPLES=OFF removes the target entirely (v1.9.5). Only whisper-server is
+# compiled (see --target below).
+RUN cmake -S /whisper -B /whisper/build -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF \
+        -DWHISPER_BUILD_EXAMPLES=ON -DWHISPER_BUILD_TESTS=OFF \
+        -DWHISPER_BUILD_SERVER=ON \
+    && cmake --build /whisper/build -j"$(nproc)" --target whisper-server \
+    && test -x /whisper/build/bin/whisper-server
+# STT model — must match the gateway default CHIMPFLOW_STT_MODEL (ggml-tiny.en).
+RUN mkdir -p /whisper-models \
+    && curl -fSL --retry 3 -o /whisper-models/ggml-tiny.en.bin \
+       https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin
+
 # ---------- runtime stage ----------
 FROM docker.io/library/ubuntu:25.10
 ENV DEBIAN_FRONTEND=noninteractive
@@ -28,6 +55,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # (webRoot() resolves web/ relative to /proc/self/exe).
 COPY --from=build /src/build/chimpflow /usr/local/lib/chimpflow/chimpflow
 COPY web/ /usr/local/lib/chimpflow/web/
+# §STT 2026-11-18: baked whisper-server + model at /opt/chimpflow/whisper
+# (the engine volume mounts /opt/chimpflow/engine, leaving this path intact).
+COPY --from=whisper-build /whisper/build/bin/whisper-server /opt/chimpflow/whisper/whisper-server
+COPY --from=whisper-build /whisper-models/ /opt/chimpflow/whisper/models/
 COPY container/entrypoint.sh /usr/local/bin/chimpflow-entrypoint
 RUN chmod +x /usr/local/bin/chimpflow-entrypoint
 # Run as container-root: rootless podman maps it to the host user, so
