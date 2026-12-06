@@ -1,4 +1,143 @@
-# Plan — OmniNet Voice Service: Local TTS Research & Architecture (2026-10-05)
+# Plan — ChimpFlow multi-agent reliability and API audio delivery (2026-12-06)
+
+This is the active engineering plan. The older engine-selection research is retained below
+for historical context. **Server-side playback/PipeWire was explicitly rejected by Lee during
+this investigation**: ChimpFlow must remain usable on headless machines and must return audio
+through the API to the authenticated agent that requested it.
+
+## Symptoms and goals
+
+- Multiple agents can request speech concurrently, but long responses sometimes never reach
+  the agent that asked for them.
+- Large summaries must not be lost merely because a foreground HTTP client or agent tool has
+  a shorter timeout than the synthesis time.
+- Concurrent work must be bounded, fair, observable, and must not overload audio.cpp.
+- Existing `/v1/audio/speech` WAV/MP3 clients must remain compatible.
+- Add a real regression suite for queueing, concurrency, long-form synthesis, failures,
+  cancellation, ownership, and result delivery. Refactor only where it makes those guarantees
+  testable. Do not modify OmniNet or add a dependency.
+
+## Verified findings
+
+1. **There was no ChimpFlow speech queue.** Every connection entered the route independently
+   and called audio.cpp directly. Long jobs held connection threads and there was no global
+   bound, owner-aware lifecycle, cancellation, or retrieval after disconnect.
+2. **Timeout layers disagreed.** ChimpFlow used a 180 s HTTP timeout for each engine chunk;
+   audio.cpp 0.9.0 reports a default 300 s model-busy timeout. A null OmniNet result was then
+   collapsed into the misleading error `engine unreachable`, hiding timeout versus refusal.
+3. **Foreground delivery is intrinsically fragile for chapters.** The existing endpoint sends
+   no bytes until every chunk and optional MP3 encode finish. A caller timeout therefore loses
+   the only copy of an otherwise successful result.
+4. **Successful requests were not logged.** Only failures were logged, without request IDs,
+   owners, queue timings, or completion records. It is impossible to prove retrospectively
+   whether the original summary was submitted. Never log secrets, source text, or audio.
+5. **Controlled reproduction of Lee's exact 4,608-byte summary:** with a 900 s client limit,
+   three simultaneous requests all returned HTTP 200. The summary produced 17 chunks and a
+   valid 16,353,644-byte PCM16/24 kHz WAV lasting 340.7 s after 167.884 s. Competing one-chunk
+   requests completed in 2.293 s and 4.467 s. Thus the content itself is valid, and an ordinary
+   45–60 s caller timeout is sufficient to reproduce the reported loss.
+6. **The 32 MiB socket-buffer suspicion was rejected.** OmniNet `sendAll()` chunks large spans;
+   `maxBufferSize` is a per-operation bound, not a total HTTP response cap. Do not change it as
+   a Cargo-cult fix.
+7. The checked-in unit tests were green at baseline after configuring a fresh build tree. The
+   old `build/` cache points to the pre-move `/projects/AI/ChimpFlow` path and cannot run CTest
+   from the current `/workspace/projects/AI/ChimpFlow` checkout.
+
+## Design
+
+### 1. One bounded, fair speech scheduler
+
+Add a small `SpeechQueue` component used by **both** synchronous and asynchronous speech routes.
+
+- Accepted work has no queue-wait deadline: it waits for synthesis and then becomes available.
+- One audio.cpp speech chunk is in flight from ChimpFlow at a time. This avoids self-inflicted
+  model-busy contention while preserving audio.cpp as an unmodified companion.
+- Jobs yield after each chunk and rejoin the FIFO, giving round-robin progress between a long
+  summary and other agents' short requests instead of one chapter monopolizing the service.
+- A configurable generous per-engine-call watchdog (default 15 minutes) is only a crashed/
+  wedged-engine safeguard, not a whole-job or queue timeout. Connection refusal remains bounded
+  by the connect timeout. Document the setting and preserve the actual failure category.
+- A bounded number of active jobs prevents unbounded memory/thread growth. A full queue returns
+  an explicit HTTP 429 with `Retry-After`; it never silently drops work.
+- Job state is synchronized and waiters use condition variables (no polling/sleep loops).
+- Shutdown wakes waiters and stops accepting work; an in-flight HTTP call completes before the
+  worker joins. No detached threads.
+
+### 2. Preserve and repair synchronous delivery
+
+`POST /v1/audio/speech` keeps the same request and WAV/MP3 response shapes. It submits to the
+shared scheduler and waits without a queue deadline, then sends the completed audio to that
+same connection. Existing chunk/model/voice-fallback headers remain.
+
+This removes server-side contention and arbitrary queue expiry, but no server can prevent an
+external caller from abandoning a foreground connection. Long-form clients should use the job
+API below when they need disconnect-safe retrieval.
+
+### 3. Add authenticated asynchronous speech jobs
+
+Add these `tts`-scoped endpoints:
+
+| Endpoint | Behaviour |
+|---|---|
+| `POST /v1/audio/speech/jobs` | Same JSON body as speech; returns 202 + job id/status immediately |
+| `GET /v1/audio/speech/jobs/<id>` | Return queued/running/succeeded/failed/cancelled state, chunk progress, timings, and error/audio URL |
+| `GET /v1/audio/speech/jobs/<id>/audio` | Return the completed WAV or MP3 to the requesting owner, with normal audio headers |
+| `DELETE /v1/audio/speech/jobs/<id>` | Cancel queued/running work; the current engine chunk may finish, later chunks do not start |
+
+- Job ids are unguessable and every lookup is bound to the authenticated key id. Another key
+  receives 404, preventing cross-agent text/audio discovery.
+- Results have explicit retention and memory bounds. Expired/evicted work cannot look like a
+  successful empty audio response. Terminal history is bounded independently of active work.
+- This API is intentionally in-memory initially: a restart is a boundary, not false durability.
+  The status semantics and limitations will be documented honestly.
+
+### 4. Make request outcomes traceable
+
+Emit one structured, privacy-safe line at acceptance and each terminal state, plus chunk error
+context: request/job id, authenticated key id, model/format, UTF-8 input bytes, chunk counts,
+queue/synthesis/total duration, output bytes, and outcome. Never include bearer keys, source
+text, voice reference contents, or audio. Include an `X-ChimpFlow-Request-Id` response header so
+an agent can correlate its own request with logs.
+
+### 5. Refactor shared speech preparation
+
+Move duplicated request validation, model defaulting, voice fallback, chunk execution, WAV
+assembly, and MP3 conversion behind testable interfaces. Preserve existing API behavior and
+bounded long-form rules. Return precise JSON errors and log engine status/body size instead of
+calling every transport failure `engine unreachable`.
+
+## Verification plan
+
+- Unit: FIFO/round-robin progress, one engine call at a time, many producers, no lost completion,
+  long+short fairness, success and malformed WAV, backend exceptions, cancellation before/during
+  work, queue saturation/429 mapping, retention, and waiter wakeup at shutdown.
+- API/integration: auth/scope/owner isolation, sync compatibility, async 202/status/download,
+  WAV+MP3 decode, long-form progress, cancellation, invalid ids, full queue, and request-id logs.
+- Stress: many simultaneous agents with unique short texts and several multi-chunk summaries;
+  verify every status, byte count, content type, decode, and request id—never just process exit.
+- Build warning-clean under the project's flags; run all unit tests and live integration tests.
+- Do not use server playback in verification. Validate audio bytes/duration with ffprobe.
+- Re-check zombies, cgroup pids, and build/test/ffmpeg/curl processes before closing the turn.
+
+## Implementation sequence
+
+- [x] Inspect architecture, OmniNet behavior, engine timeout defaults, tests, and live service.
+- [x] Reproduce Lee's exact summary concurrently and validate returned audio.
+- [x] Synchronize the two pre-existing Podman commits with `origin/main`.
+- [x] Implement and unit-test the shared scheduler and lifecycle.
+- [x] Route synchronous speech through it; add the asynchronous job/result API.
+- [x] Add request correlation, precise errors, configuration, and retention controls.
+- [x] Expand unit/integration/stress coverage and fix all failures.
+- [x] Update README, API/design/deploy docs, `/skill/` and its JSON manifest.
+- [ ] Deploy the tagged build through the authorized `ssh lee@localhost` host
+      boundary into the existing rootless Podman Quadlet, preserving its loopback
+      publication and persistent engine/data mounts. Never run the persistent
+      service inside this agent container.
+- [ ] Review the diff, commit with a focused message, push `main`, and verify no divergence.
+
+---
+
+# Historical plan — OmniNet Voice Service: Local TTS Research & Architecture (2026-10-05)
 
 ## What we are building
 

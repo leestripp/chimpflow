@@ -1,5 +1,6 @@
 // ChimpFlow - OmniNet voice service: API-key auth + local TTS/STT gateway
 #include "audio_format.h"
+#include "speech_queue.h"
 #include "text_chunk.h"
 
 #include "OmniNet.h"
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <iomanip>
 #include <optional>
 #include <system_error>
 #include <vector>
@@ -71,6 +73,16 @@ void sendJson(Response& resp, StatusCode code, std::string_view body) {
     resp.setBody(body);
 }
 
+std::string withBuildVersion(std::string_view source) {
+    constexpr std::string_view marker = "@CHIMPFLOW_VERSION@";
+    std::string out(source);
+    for (std::size_t pos = 0; (pos = out.find(marker, pos)) != std::string::npos;) {
+        out.replace(pos, marker.size(), CHIMPFLOW_VERSION);
+        pos += std::char_traits<char>::length(CHIMPFLOW_VERSION);
+    }
+    return out;
+}
+
 bool isMasterKey(const Token::ApiKey& key) {
     return key.name == kMasterKeyName && key.hasScope("admin");
 }
@@ -104,12 +116,120 @@ std::optional<std::vector<std::string>> engineVoiceIds(
     return ids;
 }
 
+std::optional<Token::ApiKey> authorizeTts(Token::ApiKeyStore& keys,
+                                           const Request& req, Response& resp) {
+    const auto tok = bearerToken(req);
+    if (tok.empty()) {
+        sendJson(resp, StatusCode::UNAUTHORIZED,
+            R"({"error":"missing Authorization: Bearer <api_key>"})");
+        return std::nullopt;
+    }
+    auto validation = keys.validateAndUse(
+        tok, req.headerOr("X-Forwarded-For", "127.0.0.1"));
+    if (!validation.valid) {
+        sendJson(resp, StatusCode::UNAUTHORIZED,
+            nlohmann::json{{"error", "invalid api key: " + validation.error}}.dump());
+        return std::nullopt;
+    }
+    if (!validation.key->hasScope("tts")) {
+        sendJson(resp, StatusCode::FORBIDDEN,
+            R"({"error":"key lacks 'tts' scope"})");
+        return std::nullopt;
+    }
+    return std::move(*validation.key);
+}
+
+StatusCode speechHttpStatus(int status) {
+    return status >= 400 && status <= 599
+        ? static_cast<StatusCode>(status) : StatusCode::BAD_GATEWAY;
+}
+
+nlohmann::json speechJobJson(const chimpflow::SpeechJobSnapshot& job) {
+    nlohmann::json out = {
+        {"id", job.id},
+        {"object", "audio.speech.job"},
+        {"status", chimpflow::toString(job.status)},
+        {"model", job.model},
+        {"response_format", job.responseFormat},
+        {"created_at", job.createdAt},
+        {"cancel_requested", job.cancelRequested},
+        {"input_bytes", job.inputBytes},
+        {"chunks_completed", job.chunksCompleted},
+        {"chunks_total", job.reportChunkCount ? job.chunksTotal : 0},
+        {"audio_bytes", job.audioBytes},
+        {"queue_ms", job.queueMs},
+        {"synthesis_ms", job.synthesisMs},
+        {"total_ms", job.totalMs},
+        {"status_url", "/v1/audio/speech/jobs/" + job.id},
+    };
+    if (job.voiceFallback)
+        out["voice_fallback"] = *job.voiceFallback;
+    if (job.status == chimpflow::SpeechJobStatus::succeeded)
+        out["audio_url"] = "/v1/audio/speech/jobs/" + job.id + "/audio";
+    if (!job.error.empty()) {
+        out["error"] = job.error;
+        out["error_http_status"] = job.errorHttpStatus;
+    }
+    return out;
+}
+
+void setSpeechHeaders(Response& resp, const chimpflow::SpeechJobSnapshot& job) {
+    resp.setHeader("X-ChimpFlow-Request-Id", job.id);
+    if (!job.model.empty()) resp.setHeader("X-ChimpFlow-Model", job.model);
+    if (job.voiceFallback)
+        resp.setHeader("X-ChimpFlow-Voice-Fallback", Utils::urlEncode(*job.voiceFallback));
+    if (job.reportChunkCount)
+        resp.setHeader("X-ChimpFlow-Text-Chunks", std::to_string(job.chunksTotal));
+}
+
+void sendSpeechResult(Response& resp, const chimpflow::SpeechResult& result) {
+    const auto& job = result.snapshot;
+    setSpeechHeaders(resp, job);
+    if (job.status == chimpflow::SpeechJobStatus::succeeded && result.audio) {
+        resp.setStatus(StatusCode::OK);
+        resp.setContentType(job.responseFormat == "mp3" ? "audio/mpeg" : "audio/wav");
+        resp.setBody(std::span<const std::uint8_t>(*result.audio));
+        return;
+    }
+    if (job.status == chimpflow::SpeechJobStatus::failed &&
+        !job.errorResponseBody.empty()) {
+        resp.setStatus(speechHttpStatus(job.errorHttpStatus));
+        resp.setContentType(job.errorContentType);
+        resp.setBody(job.errorResponseBody);
+        return;
+    }
+    const auto status = job.status == chimpflow::SpeechJobStatus::cancelled
+        ? StatusCode::CONFLICT : speechHttpStatus(job.errorHttpStatus);
+    sendJson(resp, status, nlohmann::json{
+        {"error", job.error.empty() ? "speech synthesis did not complete" : job.error},
+        {"request_id", job.id},
+    }.dump());
+}
+
+void logSpeechEvent(std::string_view event,
+                    const chimpflow::SpeechJobSnapshot& job) {
+    std::cout << "[chimpflow] speech event=" << event
+              << " id=" << job.id
+              << " status=" << chimpflow::toString(job.status)
+              << " owner=" << job.ownerId
+              << " model=" << Utils::urlEncode(job.model)
+              << " format=" << job.responseFormat
+              << " inputBytes=" << job.inputBytes
+              << " chunks=" << job.chunksCompleted << '/' << job.chunksTotal
+              << " audioBytes=" << job.audioBytes
+              << " queueMs=" << job.queueMs
+              << " synthesisMs=" << job.synthesisMs
+              << " totalMs=" << job.totalMs;
+    if (!job.error.empty()) std::cout << " error=" << std::quoted(Utils::urlEncode(job.error));
+    std::cout << '\n';
+}
+
 // Agent-facing guide to this API, served at /skill/ (see README "Skill endpoint").
 // Written for an AI agent reader: task-oriented, exact request shapes, honest errors.
 constexpr std::string_view kSkillMd = R"CHIMP(---
 name: chimpflow-tts
 description: Local text-to-speech AND speech-to-text for AI agents on this machine. Use whenever a task needs spoken audio (prefer MP3) or audio transcription. Runs on localhost, no cloud, OpenAI-compatible endpoints.
-version: 0.3.4
+version: @CHIMPFLOW_VERSION@
 service: chimpflow
 base_url: http://127.0.0.1:8090
 ---
@@ -161,28 +281,56 @@ MP3 returns `Content-Type: audio/mpeg`; WAV returns `audio/wav`. Successful
 responses include `X-ChimpFlow-Model` with the effective model. When an unknown
 voice was replaced by the model default, `X-ChimpFlow-Voice-Fallback` contains
 the URL-encoded originally requested voice id. Unsupported formats return 400. ChimpFlow
-performs MP3 encoding locally with ffmpeg. Extra engine-specific fields pass through.
+performs MP3 encoding locally with ffmpeg. Model and voice ids are limited to
+256 bytes. Extra engine-specific fields pass through.
 
-### Short speech vs. a whole chapter
+### Short speech, chapters, and asynchronous jobs
 
-Use the SAME `/v1/audio/speech` endpoint for both. ChimpFlow automatically
-splits valid text input at paragraph/sentence/word boundaries (about 1200 bytes
-per engine request), synthesizes sequentially, joins the PCM, and returns ONE
-complete WAV or MP3. It never returns a playlist or partial chapter. The
-`X-ChimpFlow-Text-Chunks` response header reports the number of joined chunks.
+Both speech endpoints accept the same JSON and automatically split text at
+paragraph/sentence/word boundaries (about 1200 bytes per engine request).
+They join every chunk and produce ONE complete WAV or MP3. All speech shares a
+fair scheduler: one engine chunk runs at a time and long jobs yield between
+chunks so short requests from other agents make progress.
 
-- **Need speech back immediately / incremental playback?** Split sentences in
-  your own client and make ordinary foreground requests as each is needed.
-- **Want one long-form audio file?** Send the whole chapter in one request and
-  **run long-form synthesis as a background process**. Its automatic completion
-  trigger tells you when the file is ready; do not poll a job endpoint (there
-  isn't one). Use a generous HTTP client timeout because the response arrives
-  only after all chunks and encoding finish.
+Use `POST /v1/audio/speech` for short foreground audio. For a chapter or any
+request that might outlast your HTTP client timeout, create a retained job:
+
+    curl -fsS -X POST http://127.0.0.1:8090/v1/audio/speech/jobs \
+      -H "Authorization: Bearer $CHIMPFLOW_KEY" \
+      -H "Content-Type: application/json" \
+      -d '{"model":"kokoro-82m","input":"The whole chapter…","voice":"af_heart","response_format":"mp3"}'
+
+HTTP 202 returns JSON with `id`, `status`, and `status_url`. Read the status
+URL with the SAME key until `status` is `succeeded`, `failed`, or `cancelled`:
+
+    curl -fsS -H "Authorization: Bearer $CHIMPFLOW_KEY" \
+      http://127.0.0.1:8090/v1/audio/speech/jobs/$JOB_ID
+
+A successful status includes `audio_url`. Download it with the same key:
+
+    curl -fsS -H "Authorization: Bearer $CHIMPFLOW_KEY" \
+      "http://127.0.0.1:8090/v1/audio/speech/jobs/$JOB_ID/audio" -o chapter.mp3
+
+Statuses are `queued`, `running`, `succeeded`, `failed`, and `cancelled`.
+Progress fields include `chunks_completed`, `chunks_total`, `audio_bytes`, and
+queue/synthesis/total milliseconds. `error` and `error_http_status` explain a
+failure. Audio returns 409 until successful. `DELETE` on the status URL asks
+to cancel; the current engine chunk may finish, but no later chunk starts.
+
+Jobs and audio are bound to the creating API key. Other keys receive 404.
+Default retention is one hour, at most 32 terminal jobs and 256 MiB of audio;
+limits are operator-configurable. This first job store is in memory: a service
+restart clears it. Download important results promptly; expired/evicted jobs
+return 404 rather than an empty successful response. The active queue holds
+32 jobs by default and returns 429 plus `Retry-After: 1` when full, so the
+client can retry later without losing work silently.
+
+`X-ChimpFlow-Request-Id` correlates speech responses with privacy-safe server
+logs. Logs never include bearer keys, source text, or audio.
 
 Long-form input is limited to 131072 UTF-8 bytes and 512 chunks (413 when
 exceeded). Joined WAV is capped at 256 MiB and MP3 at 64 MiB. Existing short
-clients use exactly the same request and response shapes; no client migration
-or separate long-form endpoint is needed.
+synchronous WAV/MP3 clients require no changes.
 
 ## Speech to text — POST /v1/audio/transcriptions (scope: stt)
 
@@ -215,7 +363,10 @@ Errors are JSON: `{"error":"human-readable message"}`.
 - 400: invalid request or unsupported response format; correct the request.
 - 401: missing, revoked, expired, or invalid key; ask the operator for a key.
 - 403: valid key without the required scope; use a key with `tts` or `stt`.
+- 404: unknown/expired job, or a job owned by another key.
+- 409: job audio is not ready, or cancellation arrived after a terminal state.
 - 413: long-form input exceeds the documented byte/chunk limit.
+- 429: active speech queue is full; honor `Retry-After` and retry later.
 - 502: companion engine, WAV assembly, or local MP3 encoder failed; tell the
   operator and do not retry-loop.
 - 503: voice catalog is not configured.
@@ -227,9 +378,9 @@ Errors are JSON: `{"error":"human-readable message"}`.
    Do not expose the service or send its keys/text to a cloud service.
 3. Check `/healthz`, discover `/v1/models`, then query `/v1/voices?model=<model-id>`.
 4. For speech, request `response_format: "mp3"` unless WAV is required.
-5. For immediate speech, self-split and use foreground requests. For one chapter
-   file, post the whole text as a background process and wait for its automatic
-   completion trigger rather than polling.
+5. For immediate speech, use the synchronous endpoint. For a chapter, create
+   an async job, read its status with the same key, then download `audio_url`.
+   Save the job id; a foreground client timeout cannot discard a retained job.
 6. Keep the key out of logs. A generated raw key is shown only once.
 
 ## Master-only key administration (scope: admin)
@@ -252,18 +403,22 @@ The WebUI uses the bootstrap master key. Agent keys cannot include `admin`.
 constexpr std::string_view kSkillManifest = R"CHIMP({
   "name": "chimpflow-tts",
   "description": "Local authenticated text-to-speech (prefer MP3) and speech-to-text for agents; no cloud.",
-  "version": "0.3.4",
+  "version": "@CHIMPFLOW_VERSION@",
   "base_url": "http://127.0.0.1:8090",
   "auth": {"type": "bearer", "header": "Authorization", "prefix": "Bearer ", "agent_scopes": ["tts", "stt"], "master_scope": "admin"},
   "recommended_audio_format": "mp3",
-  "long_form_tts": {"endpoint": "/v1/audio/speech", "automatic": true, "max_input_bytes": 131072, "target_chunk_bytes": 1200, "max_chunks": 512, "response": "one complete WAV or MP3", "chunk_count_header": "X-ChimpFlow-Text-Chunks", "execution": "background process with automatic completion trigger"},
+  "long_form_tts": {"automatic_chunking": true, "recommended_endpoint": "/v1/audio/speech/jobs", "synchronous_endpoint": "/v1/audio/speech", "max_input_bytes": 131072, "target_chunk_bytes": 1200, "max_chunks": 512, "response": "one complete WAV or MP3", "chunk_count_header": "X-ChimpFlow-Text-Chunks", "execution": "shared fair scheduler; async jobs are retained in memory for disconnect-safe retrieval", "default_retention_seconds": 3600},
   "endpoints": [
     {"method": "GET", "path": "/healthz", "auth": "none"},
     {"method": "GET", "path": "/skill/", "auth": "none", "returns": "agent guide markdown"},
     {"method": "GET", "path": "/skill/manifest.json", "auth": "none"},
     {"method": "GET", "path": "/v1/models", "auth": "bearer", "notes": "any valid key"},
     {"method": "GET", "path": "/v1/voices?model=<model-id>", "auth": "bearer", "notes": "any valid key; voices for the selected model"},
-    {"method": "POST", "path": "/v1/audio/speech", "auth": "bearer", "scope": "tts", "content_type": "application/json", "body": {"model": "kokoro-82m", "input": "text", "voice": "af_heart", "response_format": "mp3"}, "response_formats": {"mp3": "audio/mpeg (recommended)", "wav": "audio/wav"}, "notes": "automatic paragraph/sentence splitting and joined long-form output; use a background process for chapters"},
+    {"method": "POST", "path": "/v1/audio/speech", "auth": "bearer", "scope": "tts", "content_type": "application/json", "body": {"model": "kokoro-82m", "input": "text", "voice": "af_heart", "response_format": "mp3"}, "response_formats": {"mp3": "audio/mpeg (recommended)", "wav": "audio/wav"}, "notes": "automatic paragraph/sentence splitting and joined output; recommended for short foreground requests; use the jobs endpoint for chapters"},
+    {"method": "POST", "path": "/v1/audio/speech/jobs", "auth": "bearer", "scope": "tts", "content_type": "application/json", "body": {"model": "kokoro-82m", "input": "text", "voice": "af_heart", "response_format": "mp3"}, "returns": "202 with owner-bound job id and status_url; recommended for chapters"},
+    {"method": "GET", "path": "/v1/audio/speech/jobs/{id}", "auth": "bearer", "scope": "tts", "returns": "queued/running/succeeded/failed/cancelled state, progress, timings, error and audio_url"},
+    {"method": "GET", "path": "/v1/audio/speech/jobs/{id}/audio", "auth": "bearer", "scope": "tts", "returns": "completed WAV or MP3; 409 until successful; 404 for other owners or expired jobs"},
+    {"method": "DELETE", "path": "/v1/audio/speech/jobs/{id}", "auth": "bearer", "scope": "tts", "returns": "202 cancellation requested; current engine chunk may finish"},
     {"method": "POST", "path": "/v1/audio/transcriptions", "auth": "bearer", "scope": "stt", "content_type": "multipart/form-data", "body": {"file": "@speech.mp3", "model": "whisper"}, "returns": "JSON transcription"},
     {"method": "GET", "path": "/admin/keys", "auth": "bearer", "scope": "admin"},
     {"method": "POST", "path": "/admin/keys", "auth": "bearer", "scope": "admin", "body": {"name": "agent-name", "scopes": ["tts", "stt"]}, "notes": "agent scopes only; rawKey returned once; scopes default to tts+stt"},
@@ -273,7 +428,7 @@ constexpr std::string_view kSkillManifest = R"CHIMP({
     {"method": "GET", "path": "/admin/engine/models", "auth": "bearer", "scope": "admin"},
     {"method": "GET", "path": "/admin/engine/stt", "auth": "bearer", "scope": "admin"}
   ],
-  "errors": {"shape": {"error": "message"}, "400": "invalid request/format", "413": "long-form input too large", "401": "missing/invalid/revoked key", "403": "missing scope", "502": "engine or MP3 encoder failed", "503": "voice catalog unconfigured"}
+  "errors": {"shape": {"error": "message"}, "400": "invalid request/format", "401": "missing/invalid/revoked key", "403": "missing scope", "404": "unknown, expired, or other-owner job", "409": "audio not ready or job already terminal", "413": "long-form input too large", "429": "active speech queue full; honor Retry-After", "502": "engine or MP3 encoder failed", "503": "voice catalog unconfigured"}
 })CHIMP";
 
 }  // namespace
@@ -318,6 +473,34 @@ int main() {
               << " ffmpeg=" << cfgFfmpeg
               << " voicesDir=" << (cfgVoicesDir.empty() ? "<unset>" : cfgVoicesDir) << std::endl;
 
+    const auto cfgEngineTimeout = std::chrono::seconds{
+        std::stoul(envOr("CHIMPFLOW_ENGINE_TIMEOUT_SECONDS", "900"))};
+    if (cfgEngineTimeout.count() < 30)
+        throw std::invalid_argument("CHIMPFLOW_ENGINE_TIMEOUT_SECONDS must be at least 30");
+
+    // One worker owns all engine synthesis. Long jobs yield between chunks so
+    // short interactive requests are not stuck behind a whole chapter.
+    chimpflow::SpeechQueue::Config speechConfig;
+    speechConfig.maxActiveJobs = std::stoul(envOr("CHIMPFLOW_MAX_ACTIVE_SPEECH", "32"));
+    speechConfig.maxRetainedJobs = std::stoul(envOr("CHIMPFLOW_MAX_RETAINED_SPEECH_JOBS", "32"));
+    speechConfig.maxRetainedAudioBytes = std::stoull(
+        envOr("CHIMPFLOW_MAX_RETAINED_AUDIO_BYTES", "268435456"));
+    speechConfig.retention = std::chrono::seconds{
+        std::stoul(envOr("CHIMPFLOW_SPEECH_JOB_RETENTION_SECONDS", "3600"))};
+    if (speechConfig.maxActiveJobs == 0)
+        throw std::invalid_argument("CHIMPFLOW_MAX_ACTIVE_SPEECH must be greater than zero");
+    speechConfig.encodeMp3 = [&cfgFfmpeg](std::span<const std::uint8_t> wav) {
+        return chimpflow::encodeMp3(wav, cfgFfmpeg);
+    };
+    speechConfig.onStateChange = logSpeechEvent;
+    chimpflow::SpeechQueue speechQueue(std::move(speechConfig));
+    std::cout << "[chimpflow] version=" << CHIMPFLOW_VERSION
+              << " speechQueue engineChunkTimeoutSeconds=" << cfgEngineTimeout.count()
+              << " maxActiveJobs=" << speechConfig.maxActiveJobs
+              << " maxRetainedJobs=" << speechConfig.maxRetainedJobs
+              << " maxRetainedAudioBytes=" << speechConfig.maxRetainedAudioBytes
+              << " retentionSeconds=" << speechConfig.retention.count() << std::endl;
+
     Server::Config serverConfig;
     serverConfig.address = cfgListenHost;  // localhost service; set 0.0.0.0 only if exposing to LAN
     serverConfig.port = cfgListenPort;
@@ -333,7 +516,9 @@ int main() {
 
     // Health (open)
     server.get("/healthz", [](const Request&, Response& resp) {
-        sendJson(resp, StatusCode::OK, R"({"status":"ok","service":"chimpflow"})");
+        sendJson(resp, StatusCode::OK, nlohmann::json{
+            {"status", "ok"}, {"service", "chimpflow"}, {"version", CHIMPFLOW_VERSION},
+        }.dump());
     });
 
     // Agent skill doc: how an AI agent should use this API (open, like /healthz).
@@ -342,169 +527,263 @@ int main() {
     auto serveSkill = [](const Request&, Response& resp) {
         resp.setStatus(StatusCode::OK);
         resp.setContentType("text/markdown; charset=utf-8");
-        resp.setBody(kSkillMd);
+        const auto document = withBuildVersion(kSkillMd);
+        resp.setBody(document);
     };
     server.get("/skill", serveSkill);
     server.get("/skill/", serveSkill);
     server.get("/skill/manifest.json", [](const Request&, Response& resp) {
-        sendJson(resp, StatusCode::OK, kSkillManifest);
+        const auto manifest = withBuildVersion(kSkillManifest);
+        sendJson(resp, StatusCode::OK, manifest);
     });
 
-    // TTS: split long-form prose into bounded engine requests, join the PCM,
-    // then return one WAV or locally encoded MP3. Non-JSON/legacy requests keep
-    // the original single-request proxy behavior.
-    server.post("/v1/audio/speech", [&keys, &cfgEngineBase, &cfgFfmpeg](const Request& req, Response& resp) {
-        auto tok = bearerToken(req);
-        if (tok.empty()) return sendJson(resp, StatusCode::UNAUTHORIZED,
-            R"({"error":"missing Authorization: Bearer <api_key>"})");
-        auto v = keys.validateAndUse(tok, req.headerOr("X-Forwarded-For", "127.0.0.1"));
-        if (!v.valid) {
-            nlohmann::json err = {{"error", "invalid api key: " + v.error}};
-            return sendJson(resp, StatusCode::UNAUTHORIZED, err.dump());
-        }
-        if (!v.key->hasScope("tts"))
-            return sendJson(resp, StatusCode::FORBIDDEN, R"({"error":"key lacks 'tts' scope"})");
-
-        std::string engineBody(req.bodyAsString());
+    // Validate and prepare a speech request before it occupies a queue slot.
+    // The returned callable is invoked only by SpeechQueue's single worker.
+    auto prepareSpeechTask = [&cfgEngineBase, &cfgEngineTimeout](
+        const Request& req, Response& resp, std::string ownerId)
+        -> std::optional<chimpflow::SpeechTask> {
+        std::string legacyBody(req.bodyAsString());
+        const auto requestJson = nlohmann::json::parse(legacyBody, nullptr, false);
+        auto engineJson = requestJson;
         bool wantsMp3 = false;
-        const auto requestJson = nlohmann::json::parse(engineBody, nullptr, false);
-        if (!requestJson.is_discarded() && requestJson.is_object()) {
-            if (requestJson.contains("response_format")) {
-                if (!requestJson["response_format"].is_string()) {
-                    return sendJson(resp, StatusCode::BAD_REQUEST,
+        if (engineJson.is_object()) {
+            if (engineJson.contains("response_format")) {
+                if (!engineJson["response_format"].is_string()) {
+                    sendJson(resp, StatusCode::BAD_REQUEST,
                         R"({"error":"response_format must be 'mp3' or 'wav'"})");
+                    return std::nullopt;
                 }
-                const auto format = requestJson["response_format"].get<std::string>();
+                const auto format = engineJson["response_format"].get<std::string>();
                 if (format != "mp3" && format != "wav") {
-                    return sendJson(resp, StatusCode::BAD_REQUEST,
+                    sendJson(resp, StatusCode::BAD_REQUEST,
                         R"({"error":"unsupported response_format; use 'mp3' or 'wav'"})");
+                    return std::nullopt;
                 }
                 wantsMp3 = format == "mp3";
             }
-        }
-
-        auto engineJson = requestJson;
-        std::optional<std::string> voiceFallback;
-        if (engineJson.is_object()) {
             if (!engineJson.contains("model") ||
                 (engineJson["model"].is_string() && engineJson["model"].get<std::string>().empty())) {
                 engineJson["model"] = kDefaultTtsModel;
             }
-            if (engineJson["model"].is_string() && engineJson.contains("voice") &&
-                engineJson["voice"].is_string()) {
-                const auto model = engineJson["model"].get<std::string>();
-                const auto requestedVoice = engineJson["voice"].get<std::string>();
-                if (!requestedVoice.empty()) {
-                    const auto voices = engineVoiceIds(cfgEngineBase, model);
-                    if (voices && std::ranges::find(*voices, requestedVoice) == voices->end()) {
-                        std::cerr << "[chimpflow] Voice '" << Utils::urlEncode(requestedVoice)
-                                  << "' is unavailable for model '" << model
-                                  << "'; using the model default voice\n";
-                        voiceFallback = requestedVoice;
-                        engineJson.erase("voice");
+            if (engineJson["model"].is_string() &&
+                engineJson["model"].get<std::string>().size() > 256) {
+                sendJson(resp, StatusCode::BAD_REQUEST,
+                    R"({"error":"model id exceeds 256 bytes"})");
+                return std::nullopt;
+            }
+            if (engineJson.contains("voice") && engineJson["voice"].is_string() &&
+                engineJson["voice"].get<std::string>().size() > 256) {
+                sendJson(resp, StatusCode::BAD_REQUEST,
+                    R"({"error":"voice id exceeds 256 bytes"})");
+                return std::nullopt;
+            }
+        }
+
+        const bool hasText = requestJson.is_object() && requestJson.contains("input") &&
+                             requestJson["input"].is_string();
+        std::vector<std::string> chunks;
+        if (hasText) {
+            const auto input = requestJson["input"].get<std::string>();
+            if (input.size() > kMaxLongFormBytes) {
+                sendJson(resp, StatusCode::PAYLOAD_TOO_LARGE,
+                    R"({"error":"long-form input exceeds the 131072-byte chapter limit"})");
+                return std::nullopt;
+            }
+            chunks = chimpflow::splitLongForm(input);
+            if (chunks.empty()) {
+                sendJson(resp, StatusCode::BAD_REQUEST, R"({"error":"input must contain text"})");
+                return std::nullopt;
+            }
+            if (chunks.size() > kMaxTextChunks) {
+                sendJson(resp, StatusCode::PAYLOAD_TOO_LARGE,
+                    R"({"error":"long-form input requires too many speech chunks"})");
+                return std::nullopt;
+            }
+        } else {
+            // Legacy/non-JSON requests retain their single-engine-call behavior,
+            // but still pass through the scheduler and WAV validation.
+            if (engineJson.is_object()) legacyBody = engineJson.dump();
+            chunks.push_back({});
+        }
+        if (engineJson.is_object()) engineJson["response_format"] = "wav";
+
+        chimpflow::SpeechTask task;
+        task.ownerId = std::move(ownerId);
+        task.model = engineJson.is_object() && engineJson["model"].is_string()
+            ? engineJson["model"].get<std::string>() : std::string();
+        task.responseFormat = wantsMp3 ? "mp3" : "wav";
+        task.inputBytes = hasText ? requestJson["input"].get<std::string>().size()
+                                  : req.body().size();
+        task.reportChunkCount = hasText;
+        const auto chunkCount = chunks.size();
+        task.chunks = std::move(chunks);
+        task.synthesize = [
+            engineJson = std::move(engineJson), legacyBody = std::move(legacyBody),
+            hasText, chunkCount, engineBase = cfgEngineBase,
+            engineTimeout = cfgEngineTimeout, voiceChecked = false,
+            voiceFallback = std::optional<std::string>{}
+        ](std::string_view chunk, std::size_t chunkIndex) mutable
+            -> chimpflow::SpeechChunkResult {
+            if (!voiceChecked && engineJson.is_object()) {
+                voiceChecked = true;
+                if (engineJson["model"].is_string() && engineJson.contains("voice") &&
+                    engineJson["voice"].is_string()) {
+                    const auto model = engineJson["model"].get<std::string>();
+                    const auto requestedVoice = engineJson["voice"].get<std::string>();
+                    if (!requestedVoice.empty()) {
+                        const auto voices = engineVoiceIds(engineBase, model);
+                        if (voices && std::ranges::find(*voices, requestedVoice) == voices->end()) {
+                            voiceFallback = requestedVoice;
+                            engineJson.erase("voice");
+                        }
                     }
                 }
             }
-        }
-        const std::string effectiveModel = engineJson.is_object() && engineJson["model"].is_string()
-            ? engineJson["model"].get<std::string>() : std::string();
 
-        ClientConfig engineClientConfig;
-        engineClientConfig.request_timeout = std::chrono::seconds{180};
-
-        auto sendAudio = [&](std::span<const std::uint8_t> wav) {
-            if (!effectiveModel.empty()) resp.setHeader("X-ChimpFlow-Model", effectiveModel);
-            if (voiceFallback) resp.setHeader("X-ChimpFlow-Voice-Fallback", Utils::urlEncode(*voiceFallback));
-            if (wantsMp3) {
-                try {
-                    auto mp3 = chimpflow::encodeMp3(wav, cfgFfmpeg);
-                    resp.setStatus(StatusCode::OK);
-                    resp.setContentType("audio/mpeg");
-                    resp.setBody(std::move(mp3));
-                    return;
-                } catch (const std::exception& e) {
-                    std::cerr << "[chimpflow] MP3 encoding failed: " << e.what() << '\n';
-                    return sendJson(resp, StatusCode::BAD_GATEWAY,
-                        R"({"error":"local MP3 encoding failed; check CHIMPFLOW_FFMPEG"})");
-                }
-            }
-            resp.setStatus(StatusCode::OK);
-            resp.setContentType("audio/wav");
-            resp.setBody(wav);
-        };
-
-        const bool hasText = !requestJson.is_discarded() && requestJson.is_object() &&
-                             requestJson.contains("input") && requestJson["input"].is_string();
-        if (!hasText) {
-            if (engineJson.is_object()) engineBody = engineJson.dump();
+            if (hasText) engineJson["input"] = chunk;
+            const auto body = hasText ? engineJson.dump() : legacyBody;
             ClientRequest fwd;
-            fwd.method("POST").url(cfgEngineBase + "/v1/audio/speech")
-               .header("Content-Type", "application/json").body(engineBody);
-            auto r = Client::get_instance().send_blocking(fwd, engineClientConfig);
-            if (!r) return sendJson(resp, StatusCode::BAD_GATEWAY, R"({"error":"engine unreachable"})");
-            auto& er = r.value();
-            if (er.status() == StatusCode::OK) return sendAudio(er.body());
-            resp.setStatus(er.status());
-            resp.setContentType(er.header("Content-Type").empty() ? "application/json" : er.header("Content-Type"));
-            resp.setBody(er.body());
+            fwd.method("POST").url(engineBase + "/v1/audio/speech")
+               .header("Content-Type", "application/json").body(body);
+            ClientConfig clientConfig;
+            clientConfig.request_timeout = engineTimeout;
+            clientConfig.maxBufferSize = 32 * 1024 * 1024;
+            auto response = Client::get_instance().send_blocking(fwd, clientConfig);
+            const auto position = std::to_string(chunkIndex + 1) + "/" +
+                                  std::to_string(chunkCount);
+            if (!response) {
+                throw chimpflow::SpeechTaskError(502,
+                    "TTS engine " + std::string(clientErrorName(response.error())) +
+                    " on chunk " + position);
+            }
+            auto& engineResponse = response.value();
+            if (engineResponse.status() != StatusCode::OK) {
+                const auto status = static_cast<int>(engineResponse.status());
+                // Preserve normal engine errors without allowing an accidentally
+                // huge error response to bypass the retained-memory budget.
+                const auto errorBody = engineResponse.body().size() <= 64 * 1024
+                    ? std::string(engineResponse.bodyAsStringView())
+                    : std::string(R"({"error":"TTS engine returned an oversized error response"})");
+                const auto contentType = engineResponse.header("Content-Type").empty()
+                    ? "application/json" : engineResponse.header("Content-Type");
+                throw chimpflow::SpeechTaskError(status,
+                    "TTS engine chunk " + position + " returned HTTP " +
+                        std::to_string(status),
+                    errorBody, contentType);
+            }
+            return {std::vector<std::uint8_t>(engineResponse.body().begin(),
+                                              engineResponse.body().end()),
+                    std::move(voiceFallback)};
+        };
+        return task;
+    };
+
+    // Synchronous OpenAI-compatible API. Queueing and long-form chunking are
+    // internal: existing clients still receive one complete audio response.
+    server.post("/v1/audio/speech", [&keys, &speechQueue, &prepareSpeechTask](
+        const Request& req, Response& resp) {
+        const auto key = authorizeTts(keys, req, resp);
+        if (!key) return;
+        auto task = prepareSpeechTask(req, resp, key->id);
+        if (!task) return;
+        auto job = speechQueue.submit(std::move(*task), false);
+        if (!job) {
+            resp.setHeader("Retry-After", "1");
+            sendJson(resp, StatusCode::TOO_MANY_REQUESTS,
+                R"({"error":"speech queue is full; retry later"})");
             return;
         }
+        logSpeechEvent("accepted", speechQueue.inspect(job));
+        sendSpeechResult(resp, speechQueue.wait(job));
+    });
 
-        const auto input = requestJson["input"].get<std::string>();
-        if (input.size() > kMaxLongFormBytes) {
-            return sendJson(resp, StatusCode::PAYLOAD_TOO_LARGE,
-                R"({"error":"long-form input exceeds the 131072-byte chapter limit"})");
+    // Asynchronous long-form API: return 202 immediately, retain the result for
+    // a bounded period, and bind every operation to the creating API key.
+    server.post("/v1/audio/speech/jobs", [&keys, &speechQueue, &prepareSpeechTask](
+        const Request& req, Response& resp) {
+        const auto key = authorizeTts(keys, req, resp);
+        if (!key) return;
+        auto task = prepareSpeechTask(req, resp, key->id);
+        if (!task) return;
+        auto job = speechQueue.submit(std::move(*task), true);
+        if (!job) {
+            resp.setHeader("Retry-After", "1");
+            sendJson(resp, StatusCode::TOO_MANY_REQUESTS,
+                R"({"error":"speech queue is full; retry later"})");
+            return;
         }
-        const auto chunks = chimpflow::splitLongForm(input);
-        if (chunks.empty()) {
-            return sendJson(resp, StatusCode::BAD_REQUEST, R"({"error":"input must contain text"})");
-        }
-        if (chunks.size() > kMaxTextChunks) {
-            return sendJson(resp, StatusCode::PAYLOAD_TOO_LARGE,
-                R"({"error":"long-form input requires too many speech chunks"})");
-        }
+        const auto snapshot = speechQueue.inspect(job);
+        logSpeechEvent("accepted", snapshot);
+        resp.setHeader("Location", "/v1/audio/speech/jobs/" + snapshot.id);
+        setSpeechHeaders(resp, snapshot);
+        sendJson(resp, StatusCode::ACCEPTED, speechJobJson(snapshot).dump());
+    });
 
-        engineJson["response_format"] = "wav";
-        chimpflow::WavJoiner joiner;
-        for (std::size_t i = 0; i < chunks.size(); ++i) {
-            engineJson["input"] = chunks[i];
-            ClientRequest fwd;
-            fwd.method("POST").url(cfgEngineBase + "/v1/audio/speech")
-               .header("Content-Type", "application/json").body(engineJson.dump());
-            auto r = Client::get_instance().send_blocking(fwd, engineClientConfig);
-            if (!r) {
-                std::cerr << "[chimpflow] TTS engine unreachable on chunk " << (i + 1)
-                          << '/' << chunks.size() << '\n';
-                return sendJson(resp, StatusCode::BAD_GATEWAY, R"({"error":"engine unreachable during long-form synthesis"})");
-            }
-            auto& er = r.value();
-            if (er.status() != StatusCode::OK) {
-                std::cerr << "[chimpflow] TTS engine failed on chunk " << (i + 1)
-                          << '/' << chunks.size() << " with HTTP " << static_cast<int>(er.status()) << '\n';
-                resp.setStatus(er.status());
-                resp.setContentType(er.header("Content-Type").empty() ? "application/json" : er.header("Content-Type"));
-                resp.setBody(er.body());
-                return;
-            }
-            try {
-                joiner.append(er.body());
-            } catch (const std::exception& e) {
-                std::cerr << "[chimpflow] WAV assembly failed on chunk " << (i + 1)
-                          << '/' << chunks.size() << ": " << e.what() << '\n';
-                return sendJson(resp, StatusCode::BAD_GATEWAY,
-                    R"({"error":"engine returned invalid WAV audio during long-form synthesis"})");
-            }
+    constexpr std::string_view kSpeechJobPath = R"(/v1/audio/speech/jobs/cf_[a-f0-9]+)";
+    server.get(std::string(kSpeechJobPath), [&keys, &speechQueue](
+        const Request& req, Response& resp) {
+        const auto key = authorizeTts(keys, req, resp);
+        if (!key) return;
+        const auto job = speechQueue.find(req.path().substr(22), key->id);
+        if (!job) {
+            sendJson(resp, StatusCode::NOT_FOUND,
+                R"({"error":"speech job not found or retention expired"})");
+            return;
         }
+        setSpeechHeaders(resp, *job);
+        sendJson(resp, StatusCode::OK, speechJobJson(*job).dump());
+    });
 
-        try {
-            const auto wav = joiner.finish();
-            resp.setHeader("X-ChimpFlow-Text-Chunks", std::to_string(chunks.size()));
-            return sendAudio(wav);
-        } catch (const std::exception& e) {
-            std::cerr << "[chimpflow] WAV assembly failed: " << e.what() << '\n';
-            return sendJson(resp, StatusCode::BAD_GATEWAY,
-                R"({"error":"could not assemble long-form WAV audio"})");
+    server.get(R"(/v1/audio/speech/jobs/cf_[a-f0-9]+/audio)", [&keys, &speechQueue](
+        const Request& req, Response& resp) {
+        const auto key = authorizeTts(keys, req, resp);
+        if (!key) return;
+        const auto id = req.path().substr(22, req.path().size() - 28);
+        const auto result = speechQueue.audio(id, key->id);
+        if (!result) {
+            sendJson(resp, StatusCode::NOT_FOUND,
+                R"({"error":"speech job not found or retention expired"})");
+            return;
         }
+        if (result->snapshot.status != chimpflow::SpeechJobStatus::succeeded ||
+            !result->audio) {
+            setSpeechHeaders(resp, result->snapshot);
+            sendJson(resp, StatusCode::CONFLICT, nlohmann::json{
+                {"error", "speech audio is available only after successful completion"},
+                {"job", speechJobJson(result->snapshot)},
+            }.dump());
+            return;
+        }
+        sendSpeechResult(resp, *result);
+    });
+
+    server.delete_(std::string(kSpeechJobPath), [&keys, &speechQueue](
+        const Request& req, Response& resp) {
+        const auto key = authorizeTts(keys, req, resp);
+        if (!key) return;
+        const auto id = req.path().substr(22);
+        const auto cancelled = speechQueue.cancel(id, key->id);
+        if (cancelled == chimpflow::SpeechCancelResult::notFound) {
+            sendJson(resp, StatusCode::NOT_FOUND,
+                R"({"error":"speech job not found or retention expired"})");
+            return;
+        }
+        if (cancelled == chimpflow::SpeechCancelResult::alreadyTerminal) {
+            const auto job = speechQueue.find(id, key->id);
+            sendJson(resp, StatusCode::CONFLICT, nlohmann::json{
+                {"error", "speech job is already terminal"},
+                {"job", job ? speechJobJson(*job) : nlohmann::json::object()},
+            }.dump());
+            return;
+        }
+        const auto job = speechQueue.find(id, key->id);
+        if (!job) {
+            sendJson(resp, StatusCode::NOT_FOUND,
+                R"({"error":"speech job disappeared during cancellation"})");
+            return;
+        }
+        setSpeechHeaders(resp, *job);
+        sendJson(resp, StatusCode::ACCEPTED, speechJobJson(*job).dump());
     });
 
     // STT: POST /v1/audio/transcriptions (OpenAI-compatible, proxied to whisper.cpp)

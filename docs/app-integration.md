@@ -44,7 +44,11 @@ code, URLs, and logs.
 | `GET /v1/models` | None | JSON model list | Any valid key |
 | `GET /v1/voices?model=<model-id>` | Query parameter `model` | JSON voice list for that model | Any valid key |
 | `GET /v1/voices` | None | Legacy JSON WAV-directory voice list | Any valid key |
-| `POST /v1/audio/speech` | JSON speech request | WAV or MP3 bytes plus metadata headers | `tts` |
+| `POST /v1/audio/speech` | JSON speech request | Synchronous WAV or MP3 bytes plus metadata headers | `tts` |
+| `POST /v1/audio/speech/jobs` | Same JSON speech request | 202 JSON job id/status URL | `tts` |
+| `GET /v1/audio/speech/jobs/<id>` | Job id from creation | JSON state, progress, timings, error/audio URL | `tts`, owner only |
+| `GET /v1/audio/speech/jobs/<id>/audio` | Completed job id | WAV or MP3 bytes | `tts`, owner only |
+| `DELETE /v1/audio/speech/jobs/<id>` | Job id from creation | 202 cancellation requested | `tts`, owner only |
 | `POST /v1/audio/transcriptions` | Multipart audio upload | JSON transcription object | `stt` |
 
 ## Health
@@ -56,7 +60,8 @@ Example response:
 ```json
 {
   "status": "ok",
-  "service": "chimpflow"
+  "service": "chimpflow",
+  "version": "0.1.5"
 }
 ```
 
@@ -206,6 +211,7 @@ Relevant response headers:
 | `X-ChimpFlow-Model` | Successful speech responses | Effective model used |
 | `X-ChimpFlow-Voice-Fallback` | Only when an unknown voice was replaced | URL-encoded original voice ID |
 | `X-ChimpFlow-Text-Chunks` | Long-form responses | Number of synthesized text chunks |
+| `X-ChimpFlow-Request-Id` | Speech responses | Correlation id for privacy-safe lifecycle logs |
 
 A fallback is not an error. If the header is present, the request still
 returned audio using the model's default voice. URL-decode its value before
@@ -214,23 +220,56 @@ displaying arbitrary user-supplied voice IDs.
 Voice validation is best-effort. If the model's voice catalog cannot be read,
 ChimpFlow forwards the original request rather than blocking synthesis.
 
-### Long-form speech
+### Long-form speech and asynchronous jobs
 
-The same endpoint accepts long text, splits it into paragraphs/sentences,
-synthesizes the chunks, joins the audio, and returns one complete file. There
-is no job ID and no separate polling endpoint.
+Both speech endpoints accept long text, split it into paragraphs/sentences,
+synthesize the chunks, join the audio, and produce one complete file. Current
+limits are 131072 input bytes, 512 chunks, 256 MiB joined WAV, and 64 MiB MP3.
 
-Current limits:
+Use the synchronous endpoint for short foreground requests. For a chapter or
+anything that might outlast an HTTP client timeout, create a job instead:
 
-- 131072 input bytes
-- 512 chunks
-- 256 MiB joined WAV
-- 64 MiB MP3
+```http
+POST /v1/audio/speech/jobs
+Authorization: Bearer omn_sk_...
+Content-Type: application/json
+```
 
-The HTTP response arrives only after synthesis and encoding finish. Clients
-should use appropriate timeouts and avoid blocking their UI thread. For
-immediate incremental playback, split sentences in the client and make
-separate requests.
+The JSON body is identical to synchronous speech. HTTP 202 returns, for example:
+
+```json
+{
+  "id": "cf_...",
+  "object": "audio.speech.job",
+  "status": "queued",
+  "model": "kokoro-82m",
+  "response_format": "mp3",
+  "chunks_completed": 0,
+  "chunks_total": 17,
+  "status_url": "/v1/audio/speech/jobs/cf_..."
+}
+```
+
+Read `status_url` with the **same API key** until `status` is `succeeded`,
+`failed`, or `cancelled`. A successful job includes `audio_url`; GET that URL
+with the same key to receive the complete audio. Status JSON also reports
+`cancel_requested`, `input_bytes`, `audio_bytes`, `queue_ms`, `synthesis_ms`,
+`total_ms`, and `created_at`. Failed jobs include `error` and
+`error_http_status`. Audio returns 409 until the job succeeds.
+
+`DELETE /v1/audio/speech/jobs/<id>` requests cancellation. The current engine
+chunk may finish, but later chunks do not start. Cancellation after a terminal
+state returns 409.
+
+Jobs are bound to the key that created them; other keys receive 404 for status,
+audio, and cancellation. Default in-memory retention is one hour, 32 terminal
+jobs, and 256 MiB of audio. Restarting the service clears jobs. Download
+important results promptly: expired/evicted jobs return 404, never a successful
+empty audio body.
+
+All speech shares one fair scheduler. One engine chunk runs at a time, and jobs
+yield between chunks. A full active queue (32 jobs by default) returns 429 and
+`Retry-After: 1`; retry later rather than treating this as lost work.
 
 ## Speech-to-text transcription
 
@@ -279,8 +318,10 @@ response as audio.
 | `400` | Invalid JSON, missing input, unsupported response format, or another invalid request |
 | `401` | Missing, revoked, expired, or invalid API key |
 | `403` | Valid key without the required scope |
-| `404` | Endpoint does not exist; also check for an accidental `/v1/v1/...` URL |
+| `404` | Endpoint does not exist, job expired, or job belongs to another key; also check for an accidental `/v1/v1/...` URL |
+| `409` | Job audio is not ready or cancellation arrived after a terminal state |
 | `413` | Long-form input exceeds the byte/chunk limit |
+| `429` | Active speech queue is full; honor `Retry-After` and retry later |
 | `502` | Companion engine, WAV assembly, transcription engine, or MP3 encoder failed |
 | `503` | Legacy unscoped voice catalog is not configured |
 
@@ -292,8 +333,9 @@ persistent 5xx failures to the service operator.
 1. Optionally call `GET /healthz`.
 2. Call `GET /v1/models` and select a model `id`.
 3. Call `GET /v1/voices?model=<selected-id>` and select a voice `id`.
-4. Send JSON to `POST /v1/audio/speech` with `input`, `model`, `voice`, and
-   `response_format`.
+4. For short speech, send JSON to `POST /v1/audio/speech`. For long speech,
+   use `POST /v1/audio/speech/jobs`, save the id, read `status_url` until
+   terminal, and download `audio_url` after success. Use the same key throughout.
 5. Check the HTTP status and `Content-Type`.
 6. On success, consume the response body as WAV or MP3 bytes. Read
    `X-ChimpFlow-Model` and optional fallback metadata if needed.

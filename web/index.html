@@ -103,7 +103,7 @@
   <span class="dot" id="statusDot" aria-hidden="true"></span>
   <h1>ChimpFlow</h1>
   <span class="muted" id="statusText">voice service</span>
-  <span class="muted badge" title="UI build version">v0.3.4</span>
+  <span class="muted badge" id="buildBadge" title="Git release version">v…</span>
   <span class="spacer"></span>
   <button id="logoutBtn" class="hidden" type="button">Sign out</button>
 </header>
@@ -163,7 +163,7 @@
 
     <section id="tab-tts" class="card hidden">
       <h2>Synthesize</h2>
-      <p class="long-form-note"><strong>Accepts long-form text.</strong> Paste a full chapter or document. ChimpFlow automatically splits paragraphs and sentences, synthesizes every part, and returns one complete audio file. Long chapters can take several minutes; autoplay starts when the file is ready.</p>
+      <p class="long-form-note"><strong>Accepts long-form text.</strong> Paste a full chapter or document. ChimpFlow automatically splits paragraphs and sentences, synthesizes every part, and returns one complete audio file. Long chapters can take several minutes; autoplay starts when the file is ready. For unattended long-form work, use the asynchronous jobs API described below; this test bench waits for its foreground response.</p>
       <label for="ttsText">Text or full chapter</label>
       <textarea id="ttsText" spellcheck="true" placeholder="Paste a sentence, paragraph, or full chapter here…">Hello from the ChimpFlow voice service.</textarea>
       <div class="row top-gap">
@@ -312,15 +312,26 @@ effective model; X-ChimpFlow-Voice-Fallback reports the URL-encoded replaced voi
 MP3 returns Content-Type audio/mpeg. For WAV, set response_format to wav and
 save as speech.wav; the response Content-Type is audio/wav.
 
-Long-form chapters use the SAME endpoint. ChimpFlow automatically splits
-paragraphs and sentences, joins every synthesized chunk, and returns ONE complete
-WAV or MP3. X-ChimpFlow-Text-Chunks reports how many chunks were joined.
+Both speech endpoints automatically split paragraphs and sentences, join every
+synthesized chunk, and produce ONE complete WAV or MP3. X-ChimpFlow-Text-Chunks
+reports how many chunks were joined. All requests share a fair scheduler; one
+engine chunk runs at a time and long jobs yield between chunks.
 
-For immediate or incremental playback, split sentences yourself and make normal
-foreground requests. For one whole-chapter audio file, send the entire chapter
-and **run long-form synthesis as a background process**. Its automatic completion
-trigger tells you when the file is ready; do not poll a job endpoint. Use a
-generous HTTP timeout because the response arrives after all synthesis/encoding.
+Use /v1/audio/speech for short foreground speech. For a whole chapter or any
+request that might outlast your HTTP client timeout, create an async job with
+the SAME JSON body:
+
+  curl -fsS -X POST ${window.location.origin}/v1/audio/speech/jobs \\
+    -H "Authorization: Bearer $CHIMPFLOW_KEY" \\
+    -H "Content-Type: application/json" \\
+    -d '{"model":"kokoro-82m","input":"The whole chapter…","voice":"af_heart","response_format":"mp3"}'
+
+HTTP 202 returns id and status_url. GET that status URL with the same key until
+succeeded, then GET its audio_url to download the complete file. Jobs and audio
+are owner-bound; other keys receive 404. DELETE on the status URL requests
+cancellation. Audio returns 409 until successful. Default retention is one hour,
+32 terminal jobs, and 256 MiB audio; jobs are in memory and restart clears them.
+A full active queue returns 429 + Retry-After: 1 instead of dropping work.
 Long-form limits: 131072 input bytes, 512 chunks, 256 MiB WAV, 64 MiB MP3.
 
 ## 3. Speech to text
@@ -389,6 +400,19 @@ async function copyText(text, messageElement, label) {
   } catch (error) {
     showMsg(messageElement, "Automatic copy failed: " + error.message +
             ". Select the text and copy it manually.", false);
+  }
+}
+
+async function loadBuildVersion() {
+  try {
+    const response = await fetch("/skill/manifest.json", { cache:"no-store" });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const manifest = await response.json();
+    if (!/^\d+\.\d+\.\d+$/.test(manifest.version || "")) throw new Error("missing release version");
+    $("buildBadge").textContent = "v" + manifest.version;
+  } catch (error) {
+    $("buildBadge").textContent = "v?";
+    $("buildBadge").title = "Release version unavailable: " + error.message;
   }
 }
 
@@ -710,6 +734,7 @@ window.addEventListener("pagehide", () => { if (currentAudioUrl) URL.revokeObjec
 
 async function boot() {
   renderInstructions();
+  await loadBuildVersion();
   if (store.key) {
     $("apiKeyInput").value = store.key;
     await tryConnect();

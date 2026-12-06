@@ -23,11 +23,13 @@ mp3=$(mktemp /tmp/chimpflow-it-XXXX.mp3)
 long_mp3=$(mktemp /tmp/chimpflow-it-long-XXXX.mp3)
 long_headers=$(mktemp /tmp/chimpflow-it-headers-XXXX)
 long_json=$(mktemp /tmp/chimpflow-it-long-XXXX.json)
+async_json=$(mktemp /tmp/chimpflow-it-async-XXXX.json)
+async_audio=$(mktemp /tmp/chimpflow-it-async-XXXX.wav)
 default_wav=$(mktemp /tmp/chimpflow-it-default-XXXX.wav)
 default_headers=$(mktemp /tmp/chimpflow-it-default-headers-XXXX)
 id=""
 cleanup() {
-  rm -f "$wav" "$mp3" "$long_mp3" "$long_headers" "$long_json" "$default_wav" "$default_headers"
+  rm -f "$wav" "$mp3" "$long_mp3" "$long_headers" "$long_json" "$default_wav" "$default_headers" "$async_json" "$async_audio"
   if [ -n "$id" ]; then
     curl -s -X DELETE "${AUTH[@]}" "$BASE/admin/keys/$id" >/dev/null 2>&1 || true
     curl -s -X DELETE "${AUTH[@]}" "$BASE/admin/keys/$id/permanent" >/dev/null 2>&1 || true
@@ -73,6 +75,23 @@ else
   bad "ffprobe cannot decode MP3 response"
 fi
 
+async_code=$(curl -s -o "$async_json" -w '%{http_code}' -X POST "$BASE/v1/audio/speech/jobs" "${AUTH[@]}" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"pocket-tts","input":"asynchronous job integration test","voice":"alba","response_format":"wav"}')
+expect "async speech job -> 202" 202 "$async_code"
+job_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$async_json" 2>/dev/null || true)
+job_state=""
+for _ in $(seq 1 120); do
+  curl -fsS "${AUTH[@]}" "$BASE/v1/audio/speech/jobs/$job_id" -o "$async_json" || true
+  job_state=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status", ""))' "$async_json" 2>/dev/null || true)
+  case "$job_state" in succeeded|failed|cancelled) break ;; esac
+  sleep 0.25
+done
+expect "async speech job succeeds" "succeeded" "$job_state"
+audio_url=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("audio_url", ""))' "$async_json" 2>/dev/null || true)
+expect "async audio download -> 200" 200 "$(curl -s -o "$async_audio" -w '%{http_code}' "${AUTH[@]}" "$BASE$audio_url")"
+if head -c 4 "$async_audio" | grep -q RIFF; then ok "async job returns retained WAV"; else bad "async job audio is not RIFF"; fi
+
 python3 - "$long_json" <<'PYLONG'
 import json
 import sys
@@ -110,9 +129,21 @@ if echo "$stt" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.g
 then ok "STT admin status: $stt"; else bad "STT admin status: $stt"; fi
 
 expect "GET /skill/manifest.json" 200 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/skill/manifest.json")"
-if curl -fsS "$BASE/skill/manifest.json" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("recommended_audio_format") == "mp3"; assert isinstance(d.get("endpoints"), list) and len(d["endpoints"]) >= 8' 2>/dev/null
-then ok "skill manifest lists endpoints and recommends MP3"; else bad "skill manifest malformed"; fi
-if curl -fsS "$BASE/skill/" | grep -q "Prefer MP3"; then ok "skill markdown recommends MP3"; else bad "skill markdown missing MP3 guidance"; fi
+if python3 - "$BASE" <<'PYMANIFEST'
+import json, re, sys, urllib.request
+base = sys.argv[1]
+with urllib.request.urlopen(base + "/healthz", timeout=3) as response:
+    health = json.load(response)
+with urllib.request.urlopen(base + "/skill/manifest.json", timeout=3) as response:
+    manifest = json.load(response)
+assert manifest.get("recommended_audio_format") == "mp3"
+assert isinstance(manifest.get("endpoints"), list) and len(manifest["endpoints"]) >= 12
+assert manifest["long_form_tts"]["recommended_endpoint"] == "/v1/audio/speech/jobs"
+assert re.fullmatch(r"\d+\.\d+\.\d+", manifest["version"])
+assert health["version"] == manifest["version"]
+PYMANIFEST
+then ok "health/skill share Git release version and async API metadata"; else bad "health/skill version or manifest malformed"; fi
+if curl -fsS "$BASE/skill/" | grep -q "/v1/audio/speech/jobs"; then ok "skill markdown documents async jobs"; else bad "skill markdown missing async jobs"; fi
 
 expect "agent keys cannot request admin scope" 403 "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/admin/keys" "${AUTH[@]}" -H 'Content-Type: application/json' -d '{"name":"it-admin-test","scopes":["admin"]}')"
 raw=$(curl -s -X POST "$BASE/admin/keys" "${AUTH[@]}" -H 'Content-Type: application/json' \
@@ -144,9 +175,9 @@ fi
 page=$(curl -fsS "$BASE/")
 for needle in 'data-delete' 'data-restore' 'navigator.clipboard.writeText' 'document.execCommand("copy")' \
               'Copy new secret key' 'Copy instructions' 'PREFER MP3' 'MP3 (recommended)' '/permanent' \
-              'Accepts long-form text' 'run long-form synthesis as a background process' \
+              'Accepts long-form text' '/v1/audio/speech/jobs' \
               'id="ttsModel"' 'loadModels()' '/v1/voices?model=' 'model, input:' \
-              'chatterbox' 'video voiceovers' 'v0.3.4'; do
+              'chatterbox' 'video voiceovers' 'id="buildBadge"' 'manifest.version'; do
   if printf '%s' "$page" | grep -qF "$needle"; then ok "WebUI control: $needle"
   else bad "WebUI control missing: $needle"; fi
 done

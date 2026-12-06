@@ -136,13 +136,21 @@ compiled-in defaults in `src/main.cpp` then apply). Edit it, then
 | `CHIMPFLOW_STT_URL` | `http://127.0.0.1:8081` | whisper.cpp STT engine |
 | `CHIMPFLOW_STT_MODEL` | `ggml-tiny.en` | whisper model basename; the whisper unit appends `.bin`, so this one value drives both the status page and the service's `--model` |
 | `CHIMPFLOW_FFMPEG` | `/usr/bin/ffmpeg` | local WAV→MP3 encoder; must provide `libmp3lame` |
+| `CHIMPFLOW_ENGINE_TIMEOUT_SECONDS` | `900` | Per-engine-chunk wedged-engine watchdog (minimum 30), not a whole-job or queue timeout |
+| `CHIMPFLOW_MAX_ACTIVE_SPEECH` | `32` | Maximum queued+running speech jobs; excess receives 429 + `Retry-After: 1` |
+| `CHIMPFLOW_MAX_RETAINED_SPEECH_JOBS` | `32` | Maximum terminal async job records retained independently of active work |
+| `CHIMPFLOW_MAX_RETAINED_AUDIO_BYTES` | `268435456` | Total retained async audio budget (256 MiB); oldest terminal jobs are evicted first |
+| `CHIMPFLOW_SPEECH_JOB_RETENTION_SECONDS` | `3600` | Terminal async status/audio retention; restart also clears the in-memory store |
 | `CHIMPFLOW_ENGINE_HOME` | `/projects/AI/ChimpFlow/engine` | audio.cpp checkout used by the generated TTS unit and default voices path |
 | `CHIMPFLOW_WHISPER_HOME` | `~/Apps/whisper.cpp` | whisper.cpp checkout used by the generated STT unit |
 
 The effective values are logged at startup
 (`journalctl --user -u chimpflow`) as
-`[chimpflow] listen=… engine=… stt=… sttModel=… ffmpeg=…`. audio.cpp itself keeps its
-own `server.json` + CLI flags.
+`[chimpflow] listen=… engine=… stt=… sttModel=… ffmpeg=…`, followed by the
+Git-tag-derived version and effective speech scheduler limits. Speech acceptance
+and terminal events include request id, owner key id, model/format, byte/chunk
+counts, timings, and outcome, but never API keys, source text, or audio.
+audio.cpp itself keeps its own `server.json` + CLI flags.
 
 ## Verification
 
@@ -164,6 +172,9 @@ badge shows the UI build version.
 | MP3 returns 502 while WAV works | ffmpeg missing or no `libmp3lame` | check `CHIMPFLOW_FFMPEG`, run `ffmpeg -encoders`, restart `chimpflow` |
 | Long-form input returns 413 | Input exceeds 131072 bytes or 512 chunks | split the book at chapter boundaries; keep each chapter in one background request |
 | Long-form WAV assembly returns 502 | Engine returned malformed or inconsistent PCM16 WAV | inspect `journalctl --user -u chimpflow` for the failed chunk; verify `chimpflow-tts` |
+| Speech submission returns 429 | All active scheduler slots are occupied | honor `Retry-After`; do not retry in a tight loop or bypass the gateway |
+| Async audio/status returns 404 | Wrong owner key, expired/evicted result, or service restarted | use the creating key and download promptly; resubmit if the in-memory job is gone |
+| Async audio returns 409 | Job is not yet successful | inspect its status JSON; failed/cancelled jobs include their terminal outcome |
 | STT card red | `chimpflow-whisper.service` down | `systemctl --user restart chimpflow-whisper` |
 | WebUI shows old layout after deploy | browser cache | badge tells the truth — hard refresh or `?v=N` |
 | Status shows wrong STT model | `kSttModel` ≠ whisper `--model` | align, rebuild, restart |

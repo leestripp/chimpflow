@@ -2,6 +2,23 @@
 
 # ChimpFlow — agent notes
 
+## Deployment boundary (Lee, updated 2026-12-06)
+
+**Never run the persistent ChimpFlow service inside Daedalus's agent container.**
+The live service is the host's rootless Podman container `chimpflow`, managed by
+`lee` through `~/.config/containers/systemd/chimpflow.container`. Local source
+edits, builds, unit tests, and isolated temporary test instances are allowed in
+the agent container. Lee has explicitly enabled and authorized host deployment
+via `ssh lee@localhost` (loopback-only, key-only SSH); use `podman` and
+`systemctl --user` through that connection. Preserve the existing container,
+bind-mounted engine/data, and loopback-only `127.0.0.1:8090` publication. Do not
+install ChimpFlow directly on the host or change sshd. See the global
+`deploy-chimpflow` skill for the supported runbook.
+
+The live API may be reachable from this container even when its host processes
+are not locally visible. Missing local systemd/journal/process visibility is not
+evidence that ChimpFlow is down.
+
 Fully local voice service for Linux (no cloud): API-key auth + WebUI
 (OmniNet/C++23) proxying audio.cpp (PocketTTS TTS) and whisper.cpp
 (ggml-tiny.en STT) — all inference on localhost. Listens on
@@ -37,6 +54,8 @@ next to itself (web root resolves via /proc/self/exe).
 
 - `src/main.cpp` — service code: auth, routes, engine proxy, bootstrap master key.
 - `src/audio_format.{h,cpp}` — bounded PCM16 WAV joiner + local WAV→MP3 ffmpeg adapter.
+- `src/speech_queue.{h,cpp}` — bounded fair scheduler, async owner-bound jobs,
+  cancellation, retention, and waiter/shutdown lifecycle.
 - `src/text_chunk.{h,cpp}` — bounded long-form paragraph/sentence/word splitting without cutting UTF-8.
   Agent-facing API guide is served at `/skill/` (markdown) and `/skill/manifest.json`
   (structured twin) — update `kSkillMd`/`kSkillManifest` in the anonymous namespace
@@ -44,7 +63,8 @@ next to itself (web root resolves via /proc/self/exe).
 - `web/index.html` — self-contained admin SPA (vanilla JS, dark theme; see the
   global `webui-design` skill — select/option/button CSS is mandatory)
 - `demo/` — ChimpEcho parrot app (standalone CMake: gtkmm-4 + PipeWire + OmniNet)
-- `tests/` — zero-dep unit harness (`test_util.h`) + `integration.sh` live suite
+- `tests/` — zero-dep unit harness, scheduler tests, hermetic fake-engine HTTP
+  integration, and `integration.sh` live suite
 - `docs/design.md` — architecture, API design, invariants (read before structural changes)
 - `resources/` — static assets (chimp banner)
 - `data/` — runtime sqlite db (gitignored)
@@ -86,9 +106,13 @@ next to itself (web root resolves via /proc/self/exe).
   pre-fix page for ~2h while every server-side check passed — the request log
   proved zero fetches from it.
 - Single-file SPAs cache heuristically and hard: serve `index.html` with
-  `Cache-Control: no-cache` and **bump the visible header badge on every WebUI
-  change** so stale renders are self-diagnosing (badge is in the header next to
-  the status dot).
+  `Cache-Control: no-cache`. The visible header badge reads `/skill/manifest.json`
+  so stale renders are self-diagnosing without a manually bumped UI version.
+- **Version rule (Lee, 2026-12-06):** the latest semantic Git tag is the single
+  release version. CMake derives `PROJECT_VERSION` from `git describe --tags
+  --abbrev=0`; health/skill metadata compile it in and WebUI reads the manifest.
+  Never hardcode independent CMake, skill, or UI release versions. Source-archive
+  container builds pass the same tag through `CHIMPFLOW_VERSION`.
 - Status-page clarity: one card per engine, titled with the binary name
   (`audio.cpp`, `whisper.cpp`) + role + endpoint + loaded model file.
   Ambiguous headings ("Engine models") caused a multi-round confusion spiral —

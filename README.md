@@ -17,6 +17,7 @@ client ──HTTP──▶│  ChimpFlow (OmniNet) ──HTTP──▶ whisper.c
 ## Features
 
 - **OpenAI-compatible TTS**: `POST /v1/audio/speech` (model, input, voice), with real **MP3 (recommended)** or WAV output and automatic whole-chapter splitting/joining
+- **Fair, reliable speech jobs** — all speech uses one bounded round-robin scheduler; `POST /v1/audio/speech/jobs` adds owner-bound status, cancellation, and disconnect-safe audio retrieval
 - **OpenAI-compatible STT**: `POST /v1/audio/transcriptions` (multipart `file` → `{"text":"..."}`, powered by local whisper.cpp)
 - **Fully local**: all inference on your hardware — no external API calls, works offline
 - **Scoped API keys**: standard agent keys have `tts` and/or `stt`; the protected
@@ -26,7 +27,7 @@ client ──HTTP──▶│  ChimpFlow (OmniNet) ──HTTP──▶ whisper.c
   model-aware MP3/WAV TTS test bench, Status tab with
   **one card per engine**: an `audio.cpp` card (TTS) and a `whisper.cpp` card (STT),
   each showing endpoint, reachability, and loaded model; the header carries a build
-  badge (currently `v0.3.4`) so a stale cached page is self-evident
+  badge read from the Git-tag-derived `/skill/manifest.json` version so a stale cached page is self-evident
 - **One-time secret copying** — the generate-key area has **Copy new secret
   key** for the newly created `rawKey`; existing rows have no Copy ID action
 - **Bootstrap master key** printed once on first run and protected from revoke/delete
@@ -40,8 +41,12 @@ ctest --test-dir build -L integration               # needs the live service (SK
 ```
 
 Unit tests cover the demo's WAV/multipart helpers, long-form text chunking,
-WAV joining, and real WAV→MP3 encoding (`tests/test_wav.cpp`,
-`tests/test_text_chunk.cpp`, `tests/test_audio_format.cpp`, zero-dependency harness).
+WAV joining, real WAV→MP3 encoding, and scheduler lifecycle/fairness
+(`tests/test_wav.cpp`, `tests/test_text_chunk.cpp`, `tests/test_audio_format.cpp`,
+`tests/test_speech_queue.cpp`, zero-dependency harness). The hermetic
+`tests/speech_api_integration.py` suite uses a fake engine and temporary database
+to verify sync compatibility, async delivery, ownership, cancellation,
+backpressure, retention, stress, and maximum backend concurrency of one.
 Integration (`tests/integration.sh`) smoke-tests a running service: auth gates
 (401/403), WAV and decoded MP3 TTS, STT round trip, /v1/models, /skill, and the
 complete key revoke/restore/permanent-delete lifecycle.
@@ -110,7 +115,11 @@ HTTP endpoint reference, JSON structures, audio responses, headers, and errors.
 | `GET /v1/voices?model=<id>` | any valid key | voices for the selected engine model; legacy unscoped URL lists `CHIMPFLOW_VOICES_DIR` WAV basenames |
 | `POST /v1/audio/transcriptions` | `stt` scope | STT, multipart `file` forwarded to whisper.cpp (`{"text":"..."}`) |
 | `GET /skill/` + `/skill/manifest.json` | none | agent guide: how an AI agent should use this API (markdown + JSON twin) |
-| `POST /v1/audio/speech` | `tts` scope | TTS with `response_format: "mp3"` (recommended) or `"wav"`; MP3 encoded locally by ffmpeg |
+| `POST /v1/audio/speech` | `tts` scope | Synchronous TTS with `response_format: "mp3"` (recommended) or `"wav"`; MP3 encoded locally by ffmpeg |
+| `POST /v1/audio/speech/jobs` | `tts` scope | Accept the same JSON asynchronously → 202 + owner-bound job id/status URL; recommended for chapters |
+| `GET /v1/audio/speech/jobs/<id>` | `tts` scope | Owner-bound status, chunk progress, timings, errors, and completed audio URL |
+| `GET /v1/audio/speech/jobs/<id>/audio` | `tts` scope | Download the completed WAV/MP3 (409 until successful) |
+| `DELETE /v1/audio/speech/jobs/<id>` | `tts` scope | Request cancellation; current engine chunk may finish |
 | `GET /admin/keys` | `admin` | list keys (id, name, scopes, useCount, status) |
 | `POST /admin/keys` | `admin` | create an agent key with `tts`/`stt` scopes only (default both) → returns `rawKey` once |
 | `DELETE /admin/keys/<id>` | `admin` | revoke an agent key; bootstrap master returns 409 |
@@ -147,20 +156,30 @@ uses the model's configured default rather than failing an older application.
 `X-ChimpFlow-Model` identifies the effective model, and
 `X-ChimpFlow-Voice-Fallback` records the URL-encoded replaced voice id when fallback occurs.
 
-### Long-form chapters
+### Long-form chapters and fair scheduling
 
-The same speech endpoint automatically splits long text into paragraph/sentence
-chunks (about 1200 bytes), joins all synthesized PCM, and returns one complete
-WAV or MP3. There is no separate job endpoint. `X-ChimpFlow-Text-Chunks` reports
-the chunk count. Input is limited to 131072 bytes and 512 chunks; joined WAV is
-capped at 256 MiB and MP3 at 64 MiB.
+Both speech endpoints split long text into paragraph/sentence chunks (about
+1200 bytes), join all synthesized PCM, and produce one complete WAV or MP3.
+`X-ChimpFlow-Text-Chunks` reports the chunk count. Input is limited to 131072
+bytes and 512 chunks; joined WAV is capped at 256 MiB and MP3 at 64 MiB.
 
-For immediate incremental playback, clients should split their own sentences
-and make foreground requests. For a whole chapter returned as one file, agents
-should **run long-form synthesis as a background process** and use the tool's
-automatic completion trigger instead of polling. The HTTP response arrives only
-after synthesis and encoding complete, so long-form clients need generous
-timeouts. Existing short WAV/MP3 clients require no changes.
+All requests share a bounded scheduler with one audio.cpp chunk in flight.
+Jobs yield after each chunk, so a chapter cannot monopolize the engine ahead of
+other agents' short requests. If all 32 default active slots are occupied, the
+service returns **429 + `Retry-After: 1`** instead of silently dropping work.
+
+Use the synchronous endpoint for short foreground speech. For chapters or any
+work that might exceed a client timeout, use `POST /v1/audio/speech/jobs`, save
+the returned id/status URL, poll with the same API key until terminal, then
+download `audio_url`. The creating key alone can inspect, cancel, or download
+the job; other keys receive 404. See [the client guide](docs/app-integration.md)
+for exact JSON and examples.
+
+Retained results default to one hour, 32 terminal jobs, and 256 MiB of audio.
+They are **in memory**, not durable across restart. Download important audio
+promptly; expired/evicted jobs return 404. Source text and synthesis callbacks
+are released at the terminal transition, and neither text nor API keys are
+written to lifecycle logs. Existing short synchronous clients need no changes.
 
 ## Security notes
 
@@ -177,6 +196,7 @@ timeouts. Existing short WAV/MP3 clients require no changes.
 
 ```
 src/main.cpp       service: auth, routes, engine proxy, bootstrap
+src/speech_queue.* bounded fair scheduler and owner-bound job lifecycle
 src/audio_format.* local WAV joining and WAV→MP3 conversion via ffmpeg
 src/text_chunk.*   bounded paragraph/sentence/UTF-8 long-form splitting
 web/index.html  self-contained admin SPA (no build step)

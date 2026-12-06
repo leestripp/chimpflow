@@ -55,6 +55,12 @@ CHIMPFLOW_VOICES_DIR=$ENGINE_HOME/voice_samples
 CHIMPFLOW_STT_MODEL=ggml-tiny.en
 # Local WAV-to-MP3 encoder (libmp3lame is required).
 CHIMPFLOW_FFMPEG=/usr/bin/ffmpeg
+# Fair speech scheduler and in-memory async result retention.
+CHIMPFLOW_ENGINE_TIMEOUT_SECONDS=900
+CHIMPFLOW_MAX_ACTIVE_SPEECH=32
+CHIMPFLOW_MAX_RETAINED_SPEECH_JOBS=32
+CHIMPFLOW_MAX_RETAINED_AUDIO_BYTES=268435456
+CHIMPFLOW_SPEECH_JOB_RETENTION_SECONDS=3600
 ENV
   echo "==> Created $ENV_FILE (defaults)"
 elif ! grep -q '^CHIMPFLOW_FFMPEG=' "$ENV_FILE"; then

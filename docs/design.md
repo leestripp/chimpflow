@@ -11,7 +11,7 @@ the hard-won-facts list, see [AGENTS.md](../AGENTS.md).
   the only network use is the one-time download of model files.
 - **OpenAI-compatible surface** so existing clients (and AI agents) "just work".
 - **One auth gate** — scoped API keys in front of engines that have none.
-- **Boring operations** — user-level systemd, sqlite, no root, no containers.
+- **Boring operations** — user-level systemd or rootless Podman, sqlite, no root host install.
 
 Non-goals: general model serving, multi-user tenancy, non-localhost exposure
 by default, GPU/engine orchestration (engines are companions we expect to be
@@ -26,6 +26,7 @@ already running).
  ┌─────────────────────────────┐        ┌─▶ audio.cpp server :8080 ─▶ PocketTTS (Vulkan)   TTS
  │  ChimpFlow :8090 (OmniNet)  │─proxy──┤
  │  auth · scopes · keys       │        └─▶ whisper.cpp :8081 ──────▶ ggml-tiny.en        STT
+ │  fair TTS queue · jobs      │
  │  sqlite · WebUI · /skill    │
  └─────────────────────────────┘
 ```
@@ -34,9 +35,10 @@ ChimpFlow is deliberately **a gateway with small format adapters**. STT bodies
 pass through untouched. audio.cpp ignores `response_format: "mp3"` and always
 emits WAV, so `src/audio_format.cpp` converts successful WAV responses to real
 MP3 with local ffmpeg. `src/text_chunk.cpp` splits long-form input at paragraph,
-sentence, word, and UTF-8-safe boundaries; the route synthesizes sequentially
-and `WavJoiner` combines the PCM into one response. Engine error status/body are
-preserved; no inference runs in ChimpFlow.
+sentence, word, and UTF-8-safe boundaries. `SpeechQueue` permits one engine
+chunk in flight, yields between chunks for round-robin fairness, and bounds
+active/retained work. `WavJoiner` combines the PCM into one response. Engine
+error status/body are preserved; no inference runs in ChimpFlow.
 
 Companions (expected to be running, started independently):
 
@@ -52,7 +54,7 @@ endpoint.
 
 ## Components
 
-### ChimpFlow service (`src/main.cpp` + `src/audio_format.cpp` + `src/text_chunk.cpp`)
+### ChimpFlow service (`src/main.cpp` + `src/speech_queue.cpp` + format/chunk helpers)
 
 Routes, authentication, key administration, and engine proxying live in
 `main.cpp`; the bounded ffmpeg process/temp-file adapter lives in
@@ -64,6 +66,14 @@ Routes, authentication, key administration, and engine proxying live in
   `omn_sk_<hex>_<secret>`, stored sha-hashed, raw value returned exactly once
   at creation. Scopes: `admin`, `tts`, `stt`. Per-key use counts, revocation,
   expiry support.
+- **Speech scheduler** — synchronous and asynchronous routes both submit to
+  `SpeechQueue`. Its single worker prevents ChimpFlow-induced model contention
+  and round-robin yields after each chunk. Active jobs default to 32; excess
+  requests receive 429. Async jobs have unguessable ids and owner-key binding,
+  condition-variable wakeup, cancellation, and bounded in-memory retention
+  (one hour, 32 terminal jobs, 256 MiB audio by default). Terminal jobs release
+  source chunks and synthesis callbacks. Shutdown wakes waiters and joins the
+  worker; no detached threads.
 - **Engine proxy** — each `/v1/*` route validates the key + scope, then
   forwards to the engine. TTS accepts `mp3` (recommended) or `wav`; valid text
   is split into at most 512 chunks of about 1200 bytes, with a 131072-byte input
@@ -97,8 +107,9 @@ to **MP3 (recommended)**, also offers WAV, and provides playback and download. A
 long-form notice explain automatic splitting/joining; autoplay remains enabled
 and starts only after the complete file is ready. Status has one full card per
 engine (`audio.cpp` and `whisper.cpp`) with endpoint, reachability, and model.
-The header badge is `v0.3.4`; `index.html` is served with
-`Cache-Control: no-cache`. The master key lives in `localStorage`
+The header badge reads the release version from `/skill/manifest.json`;
+CMake derives that version from the latest semantic Git tag, so the tag is the
+single version source. `index.html` is served with `Cache-Control: no-cache`. The master key lives in `localStorage`
 (localhost-only trade-off). Clipboard actions cover the one-time secret and
 agent instructions; existing secrets are never reconstructed and there is no
 Copy ID.
@@ -129,7 +140,11 @@ sign extension, odd-chunk padding), and multipart body framing.
 | `GET /` | none | WebUI |
 | `GET /skill/`, `/skill/manifest.json` | none | agent guide (markdown + JSON twin) |
 | `GET /v1/models` | any valid key | audio.cpp model/voice list, proxied |
-| `POST /v1/audio/speech` | `tts` scope | `mp3` (recommended) or `wav`; MP3 converted from engine WAV by local ffmpeg |
+| `POST /v1/audio/speech` | `tts` scope | Synchronous `mp3` (recommended) or `wav` through the shared scheduler |
+| `POST /v1/audio/speech/jobs` | `tts` scope | Same JSON, 202 owner-bound async job; recommended for chapters |
+| `GET /v1/audio/speech/jobs/<id>` | `tts` scope | Owner-only status/progress/timings/error/audio URL |
+| `GET /v1/audio/speech/jobs/<id>/audio` | `tts` scope | Owner-only completed audio; 409 until success |
+| `DELETE /v1/audio/speech/jobs/<id>` | `tts` scope | Owner-only cooperative cancellation |
 | `POST /v1/audio/transcriptions` | `stt` scope | multipart proxied to whisper.cpp `/inference` |
 | `GET /admin/keys` | `admin` | list keys (id, name, scopes, useCount, status) |
 | `POST /admin/keys` | `admin` | create agent key (`tts`/`stt` only, default both); returns `rawKey` once |
@@ -152,9 +167,12 @@ Design choices:
 
 ## Request flows
 
-**TTS** — client → `POST /v1/audio/speech` → key+`tts` scope → validate
-`response_format` → audio.cpp WAV → return WAV unchanged or encode MP3 through
-ffmpeg. 502 if audio.cpp or the encoder fails.
+**TTS** — client → synchronous speech or async job route → key+`tts` scope →
+validate/prepare chunks → shared fair `SpeechQueue` → one audio.cpp chunk at a
+time → joined WAV or local ffmpeg MP3. Synchronous requests wait and return the
+same audio shapes as before. Async responses return 202 immediately; the owner
+reads status and later downloads the retained result. Engine/encoder error
+categories are preserved instead of flattening every failure into “unreachable”.
 
 **STT** — client → `POST /v1/audio/transcriptions` (multipart `file`) →
 key+`stt` scope → forward to whisper.cpp `/inference` → JSON `{"text"}` back.
@@ -171,10 +189,10 @@ cannot be revoked or deleted.
 
 - sqlite db in the service CWD (`data/chimpflow.db` dev,
   `~/.local/share/chimpflow/` installed) — hashed keys only.
-- Engine addresses and the STT model are env-driven (`CHIMPFLOW_ENGINE_URL`,
-  `CHIMPFLOW_STT_URL`, `CHIMPFLOW_STT_MODEL`, `CHIMPFLOW_FFMPEG` in
-  `chimpflow.env`; compile-time
-  constants are the defaults); localhost is the deployment target.
+- Engine addresses, STT model, and scheduler limits are env-driven in
+  `chimpflow.env`; compile-time constants are defaults. See `docs/deploy.md`
+  for `CHIMPFLOW_ENGINE_TIMEOUT_SECONDS`, active/retained job limits, audio
+  retention bytes, and retention seconds. localhost is the deployment target.
 - Demo configuration is env-based: `CHIMPFLOW_URL`, `CHIMPFLOW_KEY`
   (default: read `~/.local/share/chimpflow/ADMIN_KEY`), `CHIMPFLOW_VOICE`.
 - The demo key needs **both** `stt` and `tts` scopes.
@@ -220,10 +238,14 @@ re-running `install.sh` after web changes.
   actually serves — it drives both the unit's `--model` and the status page
   (compiled default `kSttModel`).
 - WebUI changes require re-running `install.sh` to reach the served copy.
-- **Bump the header badge on every WebUI change** (`web/index.html`, currently
-  `v0.3.4`). The badge + `no-cache` exist because heuristic browser caching
-  showed a user a pre-fix page for hours while `curl` proved the server was
-  correct. Verify UI complaints at three layers: served bytes (`curl`), a
+- **The Git tag is the only release version.** CMake reads the latest semantic
+  tag and compiles it into health/skill metadata; the WebUI badge reads that
+  manifest. Never restore independent hardcoded CMake, skill, or UI versions.
+  Archive/container builds pass the tag through `CHIMPFLOW_VERSION` because
+  they have no `.git` metadata. The badge + `no-cache` exist because heuristic
+  browser caching showed a user a pre-fix page for hours while `curl` proved
+  the server was correct. Verify UI complaints at three layers: served bytes
+  (`curl`), a
   fresh-browser render, and the request log
   (`journalctl --user -u chimpflow | grep "succeeded - path"`) showing whether
   the browser even re-fetched.

@@ -11,6 +11,8 @@ chimpflow.out
 nohup.out
 
 # test artifacts
+__pycache__/
+*.pyc
 *.wav
 !test/fixtures/*.wav
 *.mp3
@@ -36,3 +38,6 @@ models/
 # engine runtime — local TTS binary, ggml libs, models (never commit)
 engine/
 container/omninet/
+
+# alternate local build trees
+build-*/

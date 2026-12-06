@@ -1,5 +1,29 @@
 cmake_minimum_required(VERSION 3.20)
-project(ChimpFlow VERSION 0.2.0 LANGUAGES CXX)
+
+# The latest semantic Git tag is the release version. Archive/container builds
+# have no .git metadata, so their build entrypoint supplies the same tag via
+# -DCHIMPFLOW_VERSION=x.y.z (container/build.sh does this automatically).
+set(CHIMPFLOW_VERSION "" CACHE STRING "Release version; defaults to the latest Git tag")
+if(NOT CHIMPFLOW_VERSION)
+  find_package(Git QUIET)
+  if(GIT_FOUND)
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" describe --tags --abbrev=0
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+      OUTPUT_VARIABLE _chimpflow_git_version
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET)
+    if(_chimpflow_git_version MATCHES "^[0-9]+\.[0-9]+\.[0-9]+$")
+      set(CHIMPFLOW_VERSION "${_chimpflow_git_version}")
+    endif()
+  endif()
+endif()
+if(NOT CHIMPFLOW_VERSION MATCHES "^[0-9]+\.[0-9]+\.[0-9]+$")
+  message(FATAL_ERROR
+    "ChimpFlow needs a semantic Git tag (x.y.z), or -DCHIMPFLOW_VERSION=x.y.z for an archive build")
+endif()
+project(ChimpFlow VERSION "${CHIMPFLOW_VERSION}" LANGUAGES CXX)
+message(STATUS "ChimpFlow release version: ${PROJECT_VERSION}")
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -47,13 +71,14 @@ if(omninet_POPULATED AND EXISTS "${omninet_SOURCE_DIR}/.git")
   endif()
 endif()
 
-add_executable(chimpflow src/main.cpp src/audio_format.cpp src/text_chunk.cpp)
+add_executable(chimpflow src/main.cpp src/audio_format.cpp src/text_chunk.cpp src/speech_queue.cpp)
 
 # OmniNet links OpenSSL/SQLite3/pthread/nlohmann_json PUBLIC, so its
 # interface propagates everything main.cpp needs.
 target_link_libraries(chimpflow PRIVATE OmniNet)
 
 target_compile_options(chimpflow PRIVATE -Wall -Wextra)
+target_compile_definitions(chimpflow PRIVATE CHIMPFLOW_VERSION="${PROJECT_VERSION}")
 
 # Install layout: binary and web/ land side by side (~/.local/lib/chimpflow with
 # prefix=$HOME/.local) — webRoot() resolves web/ relative to the executable.
