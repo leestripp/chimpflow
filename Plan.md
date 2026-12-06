@@ -129,11 +129,31 @@ calling every transport failure `engine unreachable`.
 - [x] Add request correlation, precise errors, configuration, and retention controls.
 - [x] Expand unit/integration/stress coverage and fix all failures.
 - [x] Update README, API/design/deploy docs, `/skill/` and its JSON manifest.
-- [ ] Deploy the tagged build through the authorized `ssh lee@localhost` host
+- [x] Deploy the tagged build through the authorized `ssh lee@localhost` host
       boundary into the existing rootless Podman Quadlet, preserving its loopback
       publication and persistent engine/data mounts. Never run the persistent
       service inside this agent container.
-- [ ] Review the diff, commit with a focused message, push `main`, and verify no divergence.
+- [x] Review the diff, commit with a focused message, push `main`, and verify no divergence.
+
+## Release verification — 0.1.5 (2026-12-06)
+
+- Release commit/tag: `8e84646bb14af8dd52287e30d5e51d97cb788bcf` / `0.1.5`.
+  A fresh CMake configure and compile picked up `0.1.5` directly from that Git tag;
+  health, skill manifest, and the browser-rendered WebUI badge all report it.
+- Clean tagged build: all 6 CTest targets passed. No ChimpFlow/test compiler warnings.
+- Deployed image `a21ba2d69bb1505c0e82519d6e3f516e4125abe64bf5dd674e9840337536f1de`
+  through the existing rootless Podman Quadlet. Previous image remains tagged
+  `localhost/chimpflow:rollback`. Only `127.0.0.1:8090` is published; engine/data
+  mounts, model inventory, database inode, and admin-key file were preserved.
+- Real service suite: **65 passed, 0 failed** (WAV, decoded MP3, STT, sync/async
+  speech, retained audio, long-form chunking, auth/key lifecycle, and metadata).
+- Exact 4,608-byte summary: async job succeeded with 17/17 chunks and a
+  14,215,724-byte WAV (296.16 seconds, 24 kHz mono PCM), fully decoded with ffmpeg.
+  Total 130.767 s. Two competing synchronous requests finished in 8.382 s and
+  9.307 s while the long job was still running at chunk 1/17, proving interleaving.
+  Status/audio request ids matched; lifecycle logs contained no source text.
+- Test-authoring note: TTS narration duration is variable. Verify chunks, bytes,
+  format, and full decode rather than imposing an exact/minimum narration speed.
 
 ---
 
